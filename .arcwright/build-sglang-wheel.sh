@@ -7,10 +7,15 @@
 set -euo pipefail
 
 # The upstream commit this build branch sits on. The source arrives as a
-# `git archive` with no .git, so setuptools-scm cannot read it; the local label
-# marks the wheel as Arcwright-built.
+# `git archive` with no .git, so setuptools-scm cannot read it. The local label
+# names the upstream commit and the build-branch commit Arcwright archived.
 UPSTREAM_COMMIT=1ca94a0c10
-export SETUPTOOLS_SCM_PRETEND_VERSION="0.0.0.dev1+g${UPSTREAM_COMMIT:0:9}.arcwright"
+export SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SGLANG="0.0.0.dev1+g${UPSTREAM_COMMIT:0:9}.aw${ARCWRIGHT_SOURCE_COMMIT:0:9}"
+
+# Build with the profile's pinned compiler. rust/rust-toolchain.toml says 1.92,
+# which rustup would honor (and download) whenever cargo runs inside rust/; the
+# crates set no MSRV and no deny(warnings), so 1.95 is safe.
+export RUSTUP_TOOLCHAIN=1.95.0
 
 echo "== guest"
 nproc; free -g 2>/dev/null | head -2 || true; df -h . 2>/dev/null | tail -1 || true
