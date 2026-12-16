@@ -24,16 +24,28 @@ python3.12 --version; rustc --version; cargo --version
 command -v rustup >/dev/null && rustup show active-toolchain || echo "rustup: none (cargo $(cargo --version | cut -d' ' -f2) used as-is)"
 command -v uv >/dev/null && uv --version || echo "uv: none"
 
+# The guest runs as an unprivileged user whose ~/.cache is root-owned. Newer
+# coordinators set XDG_CACHE_HOME and TMPDIR under /build; until then (or if
+# either is unwritable) keep both inside the build tree.
+writable() { [ -n "${1:-}" ] && mkdir -p "$1" 2>/dev/null && [ -w "$1" ]; }
+writable "${XDG_CACHE_HOME:-}" || export XDG_CACHE_HOME="$PWD/.cache"
+writable "${TMPDIR:-}" || export TMPDIR="$PWD/.tmp"
+writable "${CARGO_HOME:-}" || export CARGO_HOME="$XDG_CACHE_HOME/cargo"
+mkdir -p "$XDG_CACHE_HOME" "$TMPDIR"
+export PIP_CACHE_DIR="$XDG_CACHE_HOME/pip"
+echo "XDG_CACHE_HOME=$XDG_CACHE_HOME TMPDIR=$TMPDIR CARGO_HOME=${CARGO_HOME:-} RUSTUP_HOME=${RUSTUP_HOME:-}"
+
 export CARGO_BUILD_JOBS="$(nproc)"
-python3.12 -m venv /tmp/wheel-venv
-/tmp/wheel-venv/bin/pip install --quiet --upgrade pip build
+VENV="$TMPDIR/wheel-venv"
+python3.12 -m venv "$VENV"
+"$VENV/bin/pip" install --quiet --upgrade pip build
 
 cd python
-/tmp/wheel-venv/bin/python -m build --wheel --outdir ../dist .
+"$VENV/bin/python" -m build --wheel --outdir ../dist .
 
 echo "== result"
 ls -la ../dist
-/tmp/wheel-venv/bin/python - <<'EOF'
+"$VENV/bin/python" - <<'EOF'
 import zipfile, glob
 whl = glob.glob("../dist/sglang-*.whl")[0]
 names = zipfile.ZipFile(whl).namelist()
