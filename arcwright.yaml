@@ -1,0 +1,24 @@
+workspace_name: sglang-custom
+
+# Builds the SGLang wheel of one pinned upstream tree on Arcwright's cuda-amd64
+# command builder, instead of compiling it on the serving container. Lives only
+# on build/* branches: each is <upstream commit> + this config, so the archive
+# Arcwright builds is exactly that upstream tree.
+
+registry_dir: .arcwright/registry
+
+build:
+  timeout_secs: 5400
+  # Only python/ (the package), rust/ (its pyo3 extensions) and proto/ (the
+  # grpc extension's .proto) feed the wheel.
+  exclude:
+    - test
+    - docs
+    - sgl-model-gateway
+    - experimental
+    - benchmark
+    - examples
+    - assets
+    - docker
+    - .claude
+    - .github
