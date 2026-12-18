@@ -1,0 +1,23 @@
+workspace_name: sglang
+
+# Builds ormandj's GLM-5.3 SGLang stack (v0.5.0) natively on Arcwright's
+# cuda-amd64 command builder (proxmox plan 200, R4): this branch is
+# overlay/glm53-ormandj-c7be3e93 (upstream c7be3e93 + the vendor's integration
+# patch + its packaging pins) plus this config. Two targets on one commit: the
+# SGLang wheel and the sglang-kernel wheel built from the same patched tree.
+
+registry_dir: .arcwright/registry
+
+build:
+  timeout_secs: 14400
+  exclude:
+    - test
+    - docs
+    - sgl-model-gateway
+    - experimental
+    - benchmark
+    - examples
+    - assets
+    - docker
+    - .claude
+    - .github

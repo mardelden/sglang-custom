@@ -1,0 +1,9 @@
+id: sglang-kernel-wheel
+language: python
+path: .
+tags: [sglang-kernel, wheel, cuda, glm53]
+build:
+  profile: cuda-amd64
+  command: bash .arcwright/build-sglang-kernel-wheel.sh
+  outputs: [dist-kernel]
+dependencies: []
