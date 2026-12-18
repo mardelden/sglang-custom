@@ -18,12 +18,20 @@ export CMAKE_BUILD_PARALLEL_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL:-$JOBS}"
 NVCC_THREADS="${NVCC_THREADS:-$THREADS}"
 echo "== sizing: ${MEM_GIB} GiB, $(nproc) vCPU -> ${CMAKE_BUILD_PARALLEL_LEVEL} jobs x ${NVCC_THREADS} nvcc threads"
 OUT="$PWD/dist-kernel"
+# Nothing records a build's memory (Arcwright: Plinth emits no metrics), so sample
+# it here every 15 s and report the peak, to tune jobs x threads from real numbers.
+MEM_LOG="$TMPDIR/mem.log"
+( while :; do free -m | awk 'NR==2{print $3}'; sleep 15; done ) > "$MEM_LOG" 2>/dev/null &
+MEM_SAMPLER=$!
+trap 'kill "$MEM_SAMPLER" 2>/dev/null || true' EXIT
 cd python/sglang/kernels/aot
 "$VENV/bin/python" -m build --wheel --no-isolation --outdir "$OUT" . \
   -Ccmake.define.ENABLE_BELOW_SM90=OFF \
   -Ccmake.define.SGL_KERNEL_ENABLE_FA3=OFF \
   -Ccmake.define.SGL_KERNEL_COMPILE_THREADS="$NVCC_THREADS" \
   -Ccmake.define.CMAKE_PREFIX_PATH="$TORCH_CMAKE"
+kill "$MEM_SAMPLER" 2>/dev/null || true
+echo "== memory: peak $(sort -n "$MEM_LOG" | tail -1) MiB used of $(free -m | awk 'NR==2{print $2}') MiB ($(wc -l < "$MEM_LOG") samples, ${CMAKE_BUILD_PARALLEL_LEVEL} jobs x ${NVCC_THREADS} threads)"
 echo "== result"
 ls -la "$OUT"
 X="$(mktemp -d)"
