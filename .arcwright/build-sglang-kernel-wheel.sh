@@ -12,12 +12,32 @@ TORCH_CMAKE="$("$VENV/bin/python" -c 'import torch; print(torch.utils.cmake_pref
 # sm_120a: 3) in parallel to fill the remaining cores. --threads changes only
 # how nvcc schedules its per-arch passes, not the code it emits.
 MEM_GIB=$(( $(awk '/MemTotal/ {print $2}' /proc/meminfo) / 1048576 ))
-JOBS=$(( (MEM_GIB - 2) / 4 )); [ "$JOBS" -ge 1 ] || JOBS=1
-THREADS=$(( $(nproc) / JOBS )); [ "$THREADS" -le 3 ] || THREADS=3; [ "$THREADS" -ge 1 ] || THREADS=1
+# Job 83a5f048 measured ~2.6 GB per nvcc job (6 jobs = 15.9 GB of 16 GiB, thrashing).
+JOBS=$(( (MEM_GIB - 2) / 3 )); [ "$JOBS" -ge 1 ] || JOBS=1
+# One gencode per compile (SM120-only, below), so nvcc --threads has nothing to split.
+THREADS=1
 export CMAKE_BUILD_PARALLEL_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL:-$JOBS}"
 NVCC_THREADS="${NVCC_THREADS:-$THREADS}"
 echo "== sizing: ${MEM_GIB} GiB, $(nproc) vCPU -> ${CMAKE_BUILD_PARALLEL_LEVEL} jobs x ${NVCC_THREADS} nvcc threads"
 OUT="$PWD/dist-kernel"
+
+# SM120-only. The fleet runs only sm_120 (RTX PRO 6000), and sgl_kernel's
+# load_utils.py loads its sm100/ library on every GPU except capability 90, so
+# the vendor wheel's sm_90 and sm_100f device code never runs here. Drop those
+# two gencodes at build time (the overlay source stays the vendor's); every
+# target keeps sm_120a, which compiles the same code as in the vendor's wheel.
+python3 - <<'PY'
+import re
+p = "python/sglang/kernels/aot/CMakeLists.txt"
+s = open(p).read()
+for g in ('"-gencode=arch=compute_90,code=sm_90"', '"-gencode=arch=compute_100f,code=sm_100f"'):
+    n = s.count(g)
+    assert n >= 1, f"{g} not found"
+    s = s.replace(g, "")
+    print(f"dropped {g} x{n}")
+assert s.count('"-gencode=arch=compute_120a,code=sm_120a"') >= 2, "sm_120a must remain for common_ops and infllm_ops"
+open(p, "w").write(s)
+PY
 # Nothing records a build's memory (Arcwright: Plinth emits no metrics), so sample
 # it here every 15 s and report the peak, to tune jobs x threads from real numbers.
 MEM_LOG="$TMPDIR/mem.log"

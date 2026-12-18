@@ -9,7 +9,7 @@ workspace_name: sglang
 registry_dir: .arcwright/registry
 
 build:
-  timeout_secs: 14400
+  timeout_secs: 21600
   exclude:
     - test
     - docs
