@@ -38,6 +38,9 @@ def _make_forward_batch(
     fb.extend_seq_lens = extend_seq_lens
     fb.extend_start_loc = extend_start_loc
     fb.spec_info.hidden_states = torch.randn(input_ids.shape[0], HIDDEN_SIZE)
+    fb.spec_info.dsa_topk_indices = None
+    fb.spec_info.dsa_seed_topk_capture = None
+    fb.reuse_dsa_topk_indices = False
     return fb
 
 
@@ -56,12 +59,33 @@ def _make_model_nextn(vocab_size: int, hidden_size: int):
     model.rot_weight = None
     model.alt_stream = None
     model.quant_config = None
-    model.mtp_block = MagicMock(side_effect=lambda **kw: (kw["hidden_states"], None))
+    model.decoder = MagicMock(
+        side_effect=lambda _positions, hidden_states, *_args, **_kwargs: (
+            hidden_states,
+            None,
+        )
+    )
+    model.shared_head = torch.nn.Module()
+    model.shared_head.norm = torch.nn.Identity()
     return model
 
 
 class TestDeepseekNextNMmEmbed(CustomTestCase):
     """DeepseekModelNextN must not call embed_tokens on MM sentinel token ids."""
+
+    def test_missing_mm_embeddings_raise_in_optimized_python_too(self):
+        input_ids = torch.tensor([1, MM_PAD_SHIFT_VALUE + 1, 2])
+        fb = _make_forward_batch(
+            input_ids,
+            mm_input_embeds=None,
+            extend_seq_lens=torch.tensor([input_ids.numel()]),
+            extend_start_loc=torch.tensor([0]),
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "requires.*mm_input_embeds"):
+            _make_model_nextn(VOCAB_SIZE, HIDDEN_SIZE).forward(
+                input_ids, torch.arange(input_ids.numel()), fb
+            )
 
     def test_mm_sentinel_ids_do_not_cause_oob(self):
         """input_ids containing MM_PAD_SHIFT_VALUE+hash must not reach embed_tokens."""
@@ -88,7 +112,9 @@ class TestDeepseekNextNMmEmbed(CustomTestCase):
         model = _make_model_nextn(VOCAB_SIZE, HIDDEN_SIZE)
 
         # Use MagicMock to track embed_tokens calls
-        mock_embed = MagicMock(side_effect=model.embed_tokens)
+        real_embed = model.embed_tokens
+        expected_tail = real_embed(input_ids[-1:]).squeeze(0)
+        mock_embed = MagicMock(side_effect=real_embed)
         object.__setattr__(model, "embed_tokens", mock_embed)
 
         with (
@@ -101,24 +127,16 @@ class TestDeepseekNextNMmEmbed(CustomTestCase):
             patch(
                 "sglang.srt.models.deepseek_nextn.get_global_expert_distribution_recorder"
             ),
-            patch("sglang.srt.models.deepseek_nextn.is_cuda", False),
-            patch("sglang.srt.models.deepseek_nextn.is_npu", False),
-            patch("sglang.srt.models.deepseek_nextn.envs") as mock_envs,
-            patch("sglang.srt.models.deepseek_nextn.get_model") as mock_get_model,
-            patch("sglang.srt.models.deepseek_nextn.get_parallel") as mock_get_parallel,
-            patch("sglang.srt.models.deepseek_nextn.get_spec") as mock_get_spec,
+            patch("sglang.srt.models.deepseek_nextn._is_cuda", False),
+            patch("sglang.srt.models.deepseek_nextn._is_npu", False),
         ):
-            mock_envs.SGLANG_NPU_USE_MULTI_STREAM.get.return_value = False
-            mock_get_model.return_value.quantization = None
-
             positions = torch.arange(num_tokens, dtype=torch.long)
-            try:
-                model.forward(input_ids, positions, fb)
-            except Exception:
-                pass  # We only care about embed_tokens call args
+            output = model.forward(input_ids, positions, fb)
 
         # embed_tokens should only be called for last_indices (the appended
         # next-token), not with the full input_ids containing MM sentinels.
+        self.assertEqual(output.shape, (num_tokens, HIDDEN_SIZE))
+        mock_embed.assert_called_once()
         for call in mock_embed.call_args_list:
             call_ids = call[0][0]
             max_id = call_ids.max().item()
@@ -129,6 +147,7 @@ class TestDeepseekNextNMmEmbed(CustomTestCase):
                 f"{VOCAB_SIZE}. MM sentinel values (MM_PAD_SHIFT_VALUE+hash) "
                 f"must not reach embed_tokens.",
             )
+        torch.testing.assert_close(fb.mm_input_embeds[-1], expected_tail)
 
     def test_no_mm_falls_back_to_embed_tokens(self):
         """Without mm_input_embeds, embed_tokens is called normally."""
@@ -146,7 +165,6 @@ class TestDeepseekNextNMmEmbed(CustomTestCase):
         model = _make_model_nextn(VOCAB_SIZE, HIDDEN_SIZE)
         mock_embed = MagicMock(side_effect=model.embed_tokens)
         object.__setattr__(model, "embed_tokens", mock_embed)
-        embed_calls = mock_embed.call_args_list
 
         with (
             patch(
@@ -158,26 +176,17 @@ class TestDeepseekNextNMmEmbed(CustomTestCase):
             patch(
                 "sglang.srt.models.deepseek_nextn.get_global_expert_distribution_recorder"
             ),
-            patch("sglang.srt.models.deepseek_nextn.is_cuda", False),
-            patch("sglang.srt.models.deepseek_nextn.is_npu", False),
-            patch("sglang.srt.models.deepseek_nextn.envs") as mock_envs,
-            patch("sglang.srt.models.deepseek_nextn.get_model") as mock_get_model,
-            patch("sglang.srt.models.deepseek_nextn.get_parallel") as mock_get_parallel,
-            patch("sglang.srt.models.deepseek_nextn.get_spec") as mock_get_spec,
+            patch("sglang.srt.models.deepseek_nextn._is_cuda", False),
+            patch("sglang.srt.models.deepseek_nextn._is_npu", False),
         ):
-            mock_envs.SGLANG_NPU_USE_MULTI_STREAM.get.return_value = False
-            mock_get_model.return_value.quantization = None
-
             positions = torch.arange(num_tokens, dtype=torch.long)
-            try:
-                model.forward(input_ids, positions, fb)
-            except Exception:
-                pass
+            output = model.forward(input_ids, positions, fb)
 
         # embed_tokens should be called with the full input_ids
-        self.assertTrue(mock_embed.call_count > 0, "embed_tokens should be called")
+        self.assertEqual(output.shape, (num_tokens, HIDDEN_SIZE))
+        mock_embed.assert_called_once()
         full_ids_call = mock_embed.call_args_list[0][0][0]
-        self.assertEqual(full_ids_call.numel(), num_tokens)
+        torch.testing.assert_close(full_ids_call, input_ids)
 
 
 if __name__ == "__main__":

@@ -588,6 +588,16 @@ class Envs:
     SGLANG_AITER_PAGED_PREFILL_ASM = EnvBool(True)
     # size the KV pool after CUDA-graph capture
     SGLANG_ENABLE_POST_CAPTURE_KV_SIZING = EnvBool(False)
+    # KDA (linear-attention) extend: run chunk_kda over token blocks of at most
+    # this many tokens (whole sequences grouped per call, longer sequences
+    # split with the recurrent state chained between blocks), so the chunk
+    # kernels' workspace scales with the block instead of the whole extend.
+    # Opt-in: 0 (default) or any value below the 64-token chunk disables
+    # blocking; larger values are rounded down to a multiple of 64. Blocking
+    # trades the per-call transient workspace for one chunk-kernel pipeline
+    # per block, plus a metadata sync for each block layout not among the
+    # four most recently seen by chunk_kda's index cache.
+    SGLANG_KDA_EXTEND_BLOCK_TOKENS = EnvInt(0)
 
     # ===================================================================
     # Scheduler token budgeting and admission
@@ -1451,6 +1461,9 @@ class Envs:
     # CUDA graphs and execution buffers
     # ===================================================================
     SGLANG_USE_BREAKABLE_CUDA_GRAPH = EnvBool(False)
+    SGLANG_BCG_RAGGED_SHAPES = EnvBool(False)
+    SGLANG_BCG_RAGGED_MAX_BS = EnvInt(16)
+    SGLANG_BCG_SEPARATE_CAPTURE_SESSIONS = EnvBool(False)
     # Guards CUDA graph executable dedup via cudaGraphExecUpdate.
     SGLANG_ENABLE_CUDA_GRAPH_DEDUP = EnvBool(False)
     SGLANG_MEMORY_SAVER_CUDA_GRAPH = EnvBool(False)
@@ -1462,6 +1475,14 @@ class Envs:
     # Eager forward wraps the ForwardBatch's own tensors instead of copying them
     # into the CUDA graph buffer registry (no per-iter device-to-device copy).
     SGLANG_EAGER_INPUT_NO_COPY = EnvBool(False)
+    # Directory for allocator-history forensics snapshots (unset = disabled).
+    # Snapshots map damaged addresses to the allocation site of the block a
+    # captured CUDA graph still writes through.
+    SGLANG_MEM_FORENSICS_DIR = EnvStr(None)
+    SGLANG_MEM_FORENSICS_MAX_ENTRIES = EnvInt(300000)
+    # Log per-phase device-memory peaks for extend forwards (see
+    # utils/extend_mem_profile.py). Host-side counters only; no device sync.
+    SGLANG_EXTEND_MEM_PROFILE = EnvBool(False)
 
     # ===================================================================
     # Tokenizer, request state, embeddings, and reasoning controls

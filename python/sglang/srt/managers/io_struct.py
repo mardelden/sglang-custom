@@ -2249,6 +2249,24 @@ class SetInternalStateReqOutput(BaseReq, kw_only=True):
     updated: bool
 
 
+class MarkServingStartedReqInput(BaseReq, kw_only=True):
+    """Internal control signal: the sending tokenizer worker has finished every
+    request-driven warmup, so Triton kernel loads the schedulers see from now
+    on are lazy first-uses at serving time (see ``triton_load_watch``).
+    Fanned out to every scheduler rank like the other control requests; each
+    rank arms its diagnostics once it has heard from every tokenizer worker."""
+
+    pass
+
+
+class MarkServingStartedReqOutput(BaseReq, kw_only=True):
+    # Whether this rank has armed its late-load diagnostics (now or earlier).
+    marked: bool
+    # Signals this rank has received so far, and how many it waits for.
+    signals_received: int
+    signals_expected: int
+
+
 class ProfileReqType(Enum):
     START_PROFILE = 1
     STOP_PROFILE = 2

@@ -27,6 +27,7 @@ register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 class TestPrefillCudaGraphPadding(CustomTestCase):
     def _make_runner(self):
         runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner._bcg_ragged_shapes = False
         runner._is_full_backend = False
         runner.enable_lora = False
         runner._capture_chunked_prefix = False
@@ -74,6 +75,45 @@ class TestPrefillCudaGraphPadding(CustomTestCase):
         self.assertTrue(runner.can_run_graph(batch))
         runner.prefer_eager_mixed_prefill = True
         self.assertFalse(runner.can_run_graph(batch))
+
+    def test_ragged_graph_falls_back_for_uncaptured_request_count(self):
+        runner = self._make_runner()
+        runner._bcg_ragged_shapes = True
+        runner._bcg_ragged_max_bs = 1
+        runner.backend = mock.Mock()
+        runner.backend.can_run.return_value = True
+        batch = self._make_forward_batch(8)
+        self.assertTrue(runner.can_run_graph(batch))
+        key = runner.backend.can_run.call_args.args[1]
+        self.assertEqual((key.size, key.variant_label), (16, "bcg_bs_1"))
+        batch.batch_size = 4
+        batch.extend_prefix_lens_cpu = [0] * 4
+        runner.backend.can_run.reset_mock()
+        self.assertFalse(runner.can_run_graph(batch))
+        runner.backend.can_run.assert_not_called()
+
+    def test_ragged_metadata_keeps_request_counts_separate(self):
+        runner = self._make_runner()
+        runner._bcg_ragged_shapes = True
+        one = self._make_forward_batch(8)
+        two = self._make_forward_batch(8)
+        two.batch_size = 2
+        saved = {runner._shape_key(16, one): object()}
+        saved[runner._shape_key(16, two)] = object()
+        self.assertEqual(len(saved), 2)
+        self.assertIsNot(
+            saved[runner._shape_key(16, one)],
+            saved[runner._shape_key(16, two)],
+        )
+
+    def test_ragged_capture_rejects_context_overflow_before_allocation(self):
+        runner = self._make_runner()
+        runner._bcg_ragged_shapes = True
+        runner.model_runner = SimpleNamespace(
+            model_config=SimpleNamespace(context_len=8)
+        )
+        with self.assertRaisesRegex(ValueError, "per-request context length"):
+            runner.capture_prepare(17, capture_bs=2)
 
     def test_replay_snapshot_uses_padded_token_count(self):
         runner = self._make_runner()

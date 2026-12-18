@@ -123,19 +123,7 @@ def detect_jinja_template_content_format(chat_template: str) -> str:
 
 
 def jinja_template_may_reorder_tool_results(chat_template: str) -> bool:
-    """Detect templates that associate tool results with tool_calls by tool_call_id.
-
-    Such templates may emit media placeholders in tool_calls order rather than
-    request message order. Templates that sort/group by the tool_call_id string
-    value are intentionally excluded: their order cannot be reproduced from
-    message order alone.
-
-    This is an over-approximation: templates that merely print or validate
-    tool_call_id while rendering in message order (e.g. Mistral) also match.
-    That is safe because canonicalization keeps extraction and rendering
-    consistent for those templates too; it only reorders prompts the client
-    had already sent out of tool_calls order.
-    """
+    """Detect call-ID use so rendered media can be realigned without model-specific allowlists."""
     if not isinstance(chat_template, str):
         return False
 
@@ -165,7 +153,7 @@ def jinja_template_may_reorder_tool_results(chat_template: str) -> bool:
         ):
             return True
 
-    attribute_filters = {"map", "rejectattr", "selectattr"}
+    attribute_filters = {"groupby", "map", "rejectattr", "selectattr", "sort"}
     for filter_node in jinja_ast.find_all(jinja2.nodes.Filter):
         if filter_node.name not in attribute_filters:
             continue

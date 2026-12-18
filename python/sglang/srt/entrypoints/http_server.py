@@ -427,10 +427,11 @@ async def lifespan(fast_api_app: FastAPI):
 
                 sidecar = start_sidecar()
 
-        # Execute the general warmup
+        # Execute the general warmup. The thread delivers the serving-started
+        # signal through the tokenizer manager, which lives on this loop.
         warmup_thread = threading.Thread(
             target=_wait_and_warmup,
-            kwargs=warmup_thread_kwargs,
+            kwargs={**warmup_thread_kwargs, "event_loop": asyncio.get_running_loop()},
         )
         warmup_thread.start()
 
@@ -2384,9 +2385,7 @@ def _execute_server_warmup(server_args: ServerArgs):
                 verify=ssl_verify,
             )
             assert res.status_code == 200, f"{res.text}"
-            # Skip server_status update for Rust server
-            if not envs.SGLANG_RUST_SERVER.get():
-                _global_state.tokenizer_manager.server_status = ServerStatus.Up
+            status = ServerStatus.Up
 
         else:
             logger.info(f"Start of pd disaggregation warmup ...")
@@ -2411,14 +2410,9 @@ def _execute_server_warmup(server_args: ServerArgs):
                     get_disagg().disaggregation_mode,
                     failed_status_codes,
                 )
-            # In rust-server mode there is no TokenizerManager (readiness is
-            # the Rust server's own /health), so skip the status update.
-            if not envs.SGLANG_RUST_SERVER.get():
-                _global_state.tokenizer_manager.server_status = (
-                    ServerStatus.Up
-                    if not failed_status_codes
-                    else ServerStatus.UnHealthy
-                )
+            status = (
+                ServerStatus.Up if not failed_status_codes else ServerStatus.UnHealthy
+            )
 
     except Exception:
         last_traceback = get_exception_traceback()
@@ -2426,7 +2420,66 @@ def _execute_server_warmup(server_args: ServerArgs):
         kill_process_tree(os.getpid())
         return False
 
-    return success
+    # The status to publish once the server is allowed to report ready. The
+    # caller (_wait_and_warmup) publishes it after the serving-started signal;
+    # the Rust launch path has no TokenizerManager and ignores it.
+    return status
+
+
+# How long the warmup thread waits for the schedulers to acknowledge the
+# serving-started signal (a trivial control request; generous for busy ranks).
+SERVING_STARTED_SIGNAL_TIMEOUT_SECS = 60
+
+
+def _signal_serving_started(tokenizer_manager, event_loop=None) -> bool:
+    """Deliver the serving-started mark to every scheduler rank.
+
+    Called from the warmup thread once every request-driven warmup (custom
+    ``--warmups`` in the app lifespan, then the default warmup request) has
+    finished, and before ``ServerStatus.Up`` is published: kernels the warmups
+    deliberately loaded are not late loads, everything after this point is.
+    The control request runs on the tokenizer manager's event loop and is
+    awaited from here. Two attempts; if both fail the error is logged and the
+    schedulers stay unarmed for this process (diagnostics off, never false
+    positives), readiness is not held back. Returns whether it was delivered.
+    """
+    loop = event_loop or getattr(tokenizer_manager, "event_loop", None)
+    if loop is None:
+        logger.error(
+            "serving-started signal not sent: no event loop to run it on; the "
+            "schedulers' late Triton-load diagnostics stay unarmed."
+        )
+        return False
+
+    last_error = None
+    for attempt in (1, 2):
+        future = asyncio.run_coroutine_threadsafe(
+            tokenizer_manager.mark_serving_started(), loop
+        )
+        try:
+            replies = future.result(timeout=SERVING_STARTED_SIGNAL_TIMEOUT_SECS)
+        except Exception as e:
+            future.cancel()
+            last_error = e
+            logger.error("serving-started signal attempt %d failed: %r", attempt, e)
+            continue
+        waiting = [r for r in replies if not r.marked]
+        if waiting:
+            logger.info(
+                "serving-started signal delivered; %d scheduler rank(s) still "
+                "waiting for the other tokenizer workers (%d/%d signals).",
+                len(waiting),
+                waiting[0].signals_received,
+                waiting[0].signals_expected,
+            )
+        return True
+
+    logger.error(
+        "serving-started signal failed after 2 attempts (%r); the schedulers' "
+        "late Triton-load diagnostics stay unarmed for this process.",
+        last_error,
+    )
+    return False
 
 
 def _freeze_gc_after_server_warmup(server_args: ServerArgs):
@@ -2436,22 +2489,33 @@ def _freeze_gc_after_server_warmup(server_args: ServerArgs):
     freeze_headers = {}
     if freeze_key:
         freeze_headers["Authorization"] = f"Bearer {freeze_key}"
-    try:
-        res = requests.post(
-            server_args.url() + "/freeze_gc",
-            headers=freeze_headers,
-            timeout=10,
-            verify=ssl_verify_of(server_args),
-        )
-        res.raise_for_status()
-    except requests.exceptions.RequestException:
-        logger.warning("post-warmup freeze_gc failed", exc_info=True)
+    # With --skip-server-warmup this runs while the model is still loading,
+    # minutes before uvicorn listens; a single immediate POST produced a
+    # connection-refused traceback on every boot and silently skipped the
+    # freeze. Retry until the server is up (bounded), then freeze.
+    deadline = time.perf_counter() + 3600.0
+    while True:
+        try:
+            res = requests.post(
+                server_args.url() + "/freeze_gc",
+                headers=freeze_headers,
+                timeout=10,
+                verify=ssl_verify_of(server_args),
+            )
+            res.raise_for_status()
+            return
+        except requests.exceptions.RequestException:
+            if time.perf_counter() >= deadline:
+                logger.warning("post-warmup freeze_gc failed", exc_info=True)
+                return
+            time.sleep(5.0)
 
 
 def _wait_and_warmup(
     server_args: ServerArgs,
     launch_callback: Optional[Callable[[], None]] = None,
     execute_warmup_func: Callable = _execute_server_warmup,
+    event_loop: Optional[asyncio.AbstractEventLoop] = None,
 ):
     if get_model().checkpoint_engine_wait_weights_before_ready:
         _wait_weights_ready()
@@ -2464,11 +2528,20 @@ def _wait_and_warmup(
             get_exec().moe.ep_join_mode,
         )
 
+    status = ServerStatus.Up
     if not get_serving().skip_server_warmup and not skip_elastic_joiner_warmup:
-        if not execute_warmup_func(server_args):
+        result = execute_warmup_func(server_args)
+        if not result:
             return
-    else:
-        _global_state.tokenizer_manager.server_status = ServerStatus.Up
+        if isinstance(result, ServerStatus):
+            status = result
+
+    # Every request-driven warmup is done (custom --warmups ran in the app
+    # lifespan before this thread started). Arm the schedulers' late
+    # Triton-load diagnostics before readiness is advertised, on both the
+    # warmup and skip-warmup paths, so no traffic can slip in between.
+    _signal_serving_started(_global_state.tokenizer_manager, event_loop)
+    _global_state.tokenizer_manager.server_status = status
 
     _freeze_gc_after_server_warmup(server_args)
 

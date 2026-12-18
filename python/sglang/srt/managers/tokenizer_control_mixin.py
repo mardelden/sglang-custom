@@ -52,6 +52,8 @@ from sglang.srt.managers.io_struct import (
     LoadLoRAAdapterReqInput,
     LoadLoRAAdapterReqOutput,
     LoRAUpdateOutput,
+    MarkServingStartedReqInput,
+    MarkServingStartedReqOutput,
     OpenSessionReqInput,
     PdRoleSwitchReqInput,
     PdRoleSwitchReqOutput,
@@ -134,6 +136,7 @@ _COMMUNICATOR_SPECS = [
     ("profile", ProfileReqOutput),
     ("get_internal_state", GetInternalStateReqOutput),
     ("set_internal_state", SetInternalStateReqOutput),
+    ("mark_serving_started", MarkServingStartedReqOutput),
     ("expert_distribution", ExpertDistributionReqOutput),
     ("begin_weight_update", BeginWeightUpdateReqOutput),
     ("end_weight_update", EndWeightUpdateReqOutput),
@@ -966,6 +969,21 @@ class TokenizerControlMixin:
             SetInternalStateReqOutput
         ] = await self.set_internal_state_communicator(obj)
         return [res.updated for res in responses]
+
+    async def mark_serving_started(
+        self: TokenizerManager,
+    ) -> List[MarkServingStartedReqOutput]:
+        """Tell every scheduler rank this worker's request-driven warmups are done.
+
+        Sent once per tokenizer worker after its warmups (the default warmup
+        request and ``--warmups``) and before it reports ready; a scheduler
+        arms its late Triton-load diagnostics once every worker has signalled.
+        Returns one reply per DP rank.
+        """
+        self.auto_create_handle_loop()
+        return await self.mark_serving_started_communicator(
+            MarkServingStartedReqInput()
+        )
 
     async def dumper_control(
         self: TokenizerManager, obj: DumperControlReqInput

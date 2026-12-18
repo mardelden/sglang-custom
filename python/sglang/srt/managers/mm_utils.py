@@ -30,6 +30,7 @@ from sglang.srt.managers.io_struct import (
 # Preserve the existing initialization import for downstream callers.
 from sglang.srt.managers.mm_schedule import (
     DataEmbeddingFunc,
+    _offload_items_to_host,
     get_embedding_and_mask,
 )
 from sglang.srt.managers.mm_schedule import (
@@ -53,6 +54,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.utils import (
     assert_int64_array,
+    extend_mem_profile,
     flatten_nested_list,
     print_warning_once,
 )
@@ -450,14 +452,14 @@ def embed_mm_inputs(
         items = [
             item for item in item_flatten_list if item.is_modality(modality=modality)
         ]
+        # "image", "video", etc
+        modality_id = modality.name.lower()
         embedder = (
             None
             if data_embedding_func_mapping is None
             else data_embedding_func_mapping.get(modality, None)
         )
         if embedder is None:
-            # "image", "video", etc
-            modality_id = modality.name.lower()
             embedder = getattr(multimodal_model, f"get_{modality_id}_feature", None)
         if len(items) != 0:
             assert embedder is not None, f"no embedding method found for {modality}"
@@ -488,16 +490,22 @@ def embed_mm_inputs(
                     flatten_nested_list([item.offsets for item in mm_items])
                 )
 
-            embedding, mask, input_ids = get_embedding_and_mask(
-                data_embedding_func=embedder,
-                embedding_items=items,
-                placeholder_tensor=placeholder_tensor,
-                input_ids=input_ids,
-                items_size=items_size,
-                prefix_length=extend_prefix_lens,
-                extend_length=extend_seq_lens,
-                items_offset_list=items_offsets,
-            )
+            with extend_mem_profile.phase(f"mm-embed:{modality_id}"):
+                embedding, mask, input_ids = get_embedding_and_mask(
+                    data_embedding_func=embedder,
+                    embedding_items=items,
+                    placeholder_tensor=placeholder_tensor,
+                    input_ids=input_ids,
+                    items_size=items_size,
+                    prefix_length=extend_prefix_lens,
+                    extend_length=extend_seq_lens,
+                    items_offset_list=items_offsets,
+                )
+            # The current forward no longer needs any raw feature of this
+            # modality on the device: items in this chunk were encoded, hit
+            # the cache, or were deduplicated onto another item's encode, and
+            # items outside the chunk are not read again this forward.
+            _offload_items_to_host(items)
 
             if use_deepstack.get(modality, None) and embedding is not None:
                 embedding, deepstack_embedding = (
@@ -777,6 +785,7 @@ def general_mm_embed_routine(
                             feature.record_stream(stream)
                             mm_item.feature = feature.to("cpu", non_blocking=True)
                             offloaded = True
+                        del feature
                         if language_only:
                             precomputed = mm_item.precomputed_embeddings
                             if (
@@ -789,6 +798,7 @@ def general_mm_embed_routine(
                                     "cpu", non_blocking=True
                                 )
                                 offloaded = True
+                            del precomputed
                 if offloaded:
                     if mm_schedule.host_offload_event is None:
                         mm_schedule.host_offload_event = torch.cuda.Event()

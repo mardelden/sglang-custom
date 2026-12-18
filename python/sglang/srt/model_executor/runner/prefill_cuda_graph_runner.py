@@ -53,6 +53,7 @@ from sglang.kernels.ops.kvcache.kv_indices import (
     create_chunked_prefix_cache_kv_indices,
 )
 from sglang.srt.distributed.parallel_state import graph_capture
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.cp.bcg import (
     PrefillCPBCGInput,
@@ -422,6 +423,26 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         self.mha_companion_layers = self.model_runner.mha_companion_layers
         self.has_mha_companion_layers = any(
             layer is not None for layer in self.mha_companion_layers
+        )
+        # Hybrid KDA/GDN prefill has a real request-axis shape. A graph
+        # captured for one ragged row cannot safely be replayed for a batch
+        # with a different number of rows: DSA/MLA kernels may bake that row
+        # count into their launch geometry. Keep this experimental path
+        # opt-in; uncovered request counts fall back to eager.
+        self._bcg_ragged_shapes = (
+            self.prefill_backend_name == Backend.BREAKABLE
+            and self.has_mha_companion_layers
+            and envs.SGLANG_BCG_RAGGED_SHAPES.get()
+        )
+        if self._bcg_ragged_shapes:
+            configured_max_bs = envs.SGLANG_BCG_RAGGED_MAX_BS.get()
+            self._bcg_ragged_max_bs = max(1, min(configured_max_bs, self.max_bs))
+        else:
+            self._bcg_ragged_max_bs = 1
+        # Optionally reset backend deduplication and output-buffer bookkeeping
+        # between shapes. This does not reset third-party kernel state.
+        self._bcg_separate_capture_sessions = (
+            self._bcg_ragged_shapes and envs.SGLANG_BCG_SEPARATE_CAPTURE_SESSIONS.get()
         )
         self.moe_layers = self.model_runner.moe_layers
         self.moe_fusions = self.model_runner.moe_fusions
@@ -986,6 +1007,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
 
     def _shape_key(self, num_tokens: int, forward_batch: ForwardBatch) -> ShapeKey:
         variant = None
+        if self._bcg_ragged_shapes:
+            variant = f"bcg_bs_{forward_batch.batch_size}"
         if self._capture_chunked_prefix:
             prefix_lens = forward_batch.extend_prefix_lens_cpu
             local_max_prefix_len = (
@@ -1002,6 +1025,12 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 )
                 variant = _chunked_prefix_variant(captured_n)
         return ShapeKey(size=num_tokens, variant_label=variant)
+
+    def _capture_shape_variant(self, capture_bs: Optional[int]) -> Optional[str]:
+        if not self._bcg_ragged_shapes:
+            return None
+        assert capture_bs is not None
+        return f"bcg_bs_{capture_bs}"
 
     def _create_chunked_prefix_buffers(self) -> _ChunkedPrefixCaptureBuffers:
         """Allocate the stable chunk-metadata tensors shared by all variants."""
@@ -1283,6 +1312,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             return True
         if num_tokens > self.max_num_tokens:
             return False
+        if self._bcg_ragged_shapes:
+            if batch_size > self._bcg_ragged_max_bs:
+                return False
         # No exact-shape check: load_batch bucket-pads; only reject
         # disproportionate padding waste.
         padded_num_tokens = self._pad_to_bucket(num_tokens, self.capture_num_tokens)
@@ -1337,6 +1369,14 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             batch_max_context_len=batch_max_context_len,
         ):
             return False
+        if self._bcg_ragged_shapes:
+            static_num_tokens = self._pad_to_bucket(
+                len(forward_batch.input_ids), self.capture_num_tokens
+            )
+            if not self.backend.can_run(
+                forward_batch, self._shape_key(static_num_tokens, forward_batch)
+            ):
+                return False
         if getattr(self, "enable_cp_bcg_capture", False) and is_cp_active(
             forward_batch
         ):
@@ -1369,7 +1409,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             hidden_states=self.static_draft_hidden_states[:num_tokens],
         )
 
-    def capture_prepare(self, num_tokens: int) -> tuple[ForwardBatch, AttentionBackend]:
+    def capture_prepare(
+        self, num_tokens: int, capture_bs: Optional[int] = None
+    ) -> tuple[ForwardBatch, AttentionBackend]:
         """Build a dummy prefill ForwardBatch for capture/warmup at this shape.
 
         Default tensor inputs are fresh literals; under a Breakable
@@ -1386,10 +1428,21 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         # A prefill bucket is an aggregate token count. Capture it as the
         # fewest synthetic requests, with every request containing no more
         # than context_length tokens.
-        capture_seq_lens = [
-            min(context_length, num_tokens - start)
-            for start in range(0, num_tokens, context_length)
-        ]
+        if capture_bs is None:
+            capture_seq_lens = [
+                min(context_length, num_tokens - start)
+                for start in range(0, num_tokens, context_length)
+            ]
+        else:
+            if not self._bcg_ragged_shapes:
+                raise ValueError("capture_bs is only valid for ragged BCG capture")
+            capture_bs = min(capture_bs, num_tokens)
+            if num_tokens > capture_bs * context_length:
+                raise ValueError("ragged capture exceeds per-request context length")
+            quotient, remainder = divmod(num_tokens, capture_bs)
+            capture_seq_lens = [quotient + 1] * remainder + [quotient] * (
+                capture_bs - remainder
+            )
         if self.prefill_backend_name == Backend.FULL:
             # Full captures a fixed request-axis shape; unused slots are
             # zero-length sentinels after the context-bounded real requests.
@@ -1544,8 +1597,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     stream=get_or_create_global_graph_capture_stream()
                 ) as graph_capture_context:
                     self.stream = graph_capture_context.stream
-                    with self.backend.capture_session(self.stream):
+                    if self._bcg_separate_capture_sessions:
                         self._capture_one_stream()
+                    else:
+                        with self.backend.capture_session(self.stream):
+                            self._capture_one_stream()
         finally:
             dp_flags.capturing_prefill_graph = False
         if dp_flags.prefill_graph_has_dp_gather:
@@ -1581,20 +1637,45 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 capture_range.set_description(
                     f"Capturing prefill shape ({num_tokens=} {avail_mem=:.2f} GB)"
                 )
-            self.capture_one_shape(num_tokens)
+            if self._bcg_ragged_shapes:
+                context_length = min(
+                    self.max_context_size or self.model_runner.model_config.context_len,
+                    self.model_runner.model_config.context_len,
+                )
+                capture_bs_values = range(
+                    max(1, (num_tokens + context_length - 1) // context_length),
+                    min(self._bcg_ragged_max_bs, num_tokens) + 1,
+                )
+            else:
+                capture_bs_values = (None,)
+            for capture_bs in capture_bs_values:
+                if self._bcg_separate_capture_sessions:
+                    with self.backend.capture_session(self.stream):
+                        self.capture_one_shape(num_tokens, capture_bs=capture_bs)
+                else:
+                    self.capture_one_shape(num_tokens, capture_bs=capture_bs)
             if self._capture_chunked_prefix:
                 for captured_n in self._prefix_capture_variants:
-                    self.capture_one_shape(
-                        num_tokens,
-                        prefix_num_chunks=captured_n,
-                    )
+                    if self._bcg_separate_capture_sessions:
+                        with self.backend.capture_session(self.stream):
+                            self.capture_one_shape(
+                                num_tokens, prefix_num_chunks=captured_n
+                            )
+                    else:
+                        self.capture_one_shape(num_tokens, prefix_num_chunks=captured_n)
 
-    def capture_one_shape(self, size: int, *, prefix_num_chunks: int = 0) -> None:
+    def capture_one_shape(
+        self,
+        size: int,
+        *,
+        prefix_num_chunks: int = 0,
+        capture_bs: Optional[int] = None,
+    ) -> None:
         """Per-shape capture: build dummy ForwardBatch + run_once,
         delegate to backend. size is the prefill token count.
         """
         num_tokens = size
-        forward_batch, attn_backend = self.capture_prepare(num_tokens)
+        forward_batch, attn_backend = self.capture_prepare(num_tokens, capture_bs)
         if self.enable_cp_bcg_capture:
             assert self.prefill_cp_bcg_input is not None
             self.prefill_cp_bcg_input.prepare(
@@ -1618,7 +1699,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             variant_label=(
                 _chunked_prefix_variant(prefix_num_chunks)
                 if prefix_num_chunks
-                else None
+                else self._capture_shape_variant(capture_bs)
             ),
         )
         if prefix_num_chunks:
@@ -1675,7 +1756,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             shape_key,
             run_once,
             # DP padding can install capture-only tensors on this dummy batch;
-            # BCG retains it so their recorded addresses remain valid.
+            # retain it so their recorded addresses remain valid.
             capture_inputs=(
                 forward_batch
                 if forward_batch.global_num_tokens_gpu is not None
@@ -2105,8 +2186,12 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             static_num_tokens = len(static_forward_batch.input_ids)
             raw_num_tokens = self.raw_num_tokens
             shape_key = self._shape_key(static_num_tokens, forward_batch)
-            # The only variants this runner records are chunked-prefix ones.
-            if shape_key.variant_label is not None:
+            # Select a request-axis BCG variant when ragged capture is enabled;
+            # otherwise this is the ordinary chunked-prefix selection.
+            if (
+                shape_key.variant_label is not None
+                and self._capture_chunked_prefix
+            ):
                 self._prepare_chunked_prefix_replay(shape_key, forward_batch)
             # Replay prep, including the optional chunked-prefix gather above,
             # has finished every scheduler-shared read.

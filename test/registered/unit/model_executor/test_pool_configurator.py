@@ -87,6 +87,9 @@ def _make_model_runner(
 ):
     """Create a mock ModelRunner with the fields configurators need."""
     mr = MagicMock()
+    # Current KVCacheConfigurator gets parallel state from runtime_context.
+    # A permissive mock must not conceal a stale access to the removed field.
+    del mr.ps
 
     mr.use_mla_backend = use_mla_backend
     mr.is_draft_worker = False

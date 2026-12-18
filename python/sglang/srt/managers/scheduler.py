@@ -158,6 +158,8 @@ from sglang.srt.managers.io_struct import (
     LoadLoRAAdapterFromTensorsReqOutput,
     LoadLoRAAdapterReqInput,
     LoadLoRAAdapterReqOutput,
+    MarkServingStartedReqInput,
+    MarkServingStartedReqOutput,
     MMInputsProcessError,
     OpenSessionReqInput,
     PauseGenerationReqInput,
@@ -358,6 +360,7 @@ from sglang.srt.utils.hf_transformers_utils import (
     get_tokenizer_from_processor,
     resolve_image_processor_backend,
 )
+from sglang.srt.utils.mem_forensics import maybe_dump_memory_forensics
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
 from sglang.srt.utils.numa_utils import get_numa_node_if_available, numa_bind_to_node
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
@@ -679,6 +682,8 @@ class Scheduler(
         self.init_dsa_kpool_truncation_align()
 
         self.init_weight_updater()
+
+        self.serving_started_signals_received = 0
 
         # Init request dispatcher
         self.init_request_dispatcher()
@@ -1663,12 +1668,6 @@ class Scheduler(
             self.copy_stream
         )
 
-        if not self.enable_overlap:
-            return
-
-        self.batch_record_buf = [None] * 2
-        self.batch_record_ct = 0
-
     def maybe_init_ngram_embedding(self):
         self.ngram_embedding_manager = (
             self.tp_worker.model_runner.ngram_embedding_manager
@@ -1799,6 +1798,7 @@ class Scheduler(
                 (ShutdownReq, self.handle_shutdown),
                 (GetInternalStateReq, self.get_internal_state),
                 (SetInternalStateReq, self.set_internal_state),
+                (MarkServingStartedReqInput, self.handle_mark_serving_started),
                 (RpcReqInput, self.handle_rpc_request),
                 (ExpertDistributionReq, self.expert_distribution_handle),
                 (LoadLoRAAdapterReqInput, self.load_lora_adapter),
@@ -1860,7 +1860,12 @@ class Scheduler(
         # Engine init (graph capture, warmups) is done; from here on any
         # Triton kernel device-load is a lazy first-use at serving time.
         triton_load_watch.install()
-        triton_load_watch.mark_serving_started()
+        if triton_load_watch.expected_serving_started_signals() == 0:
+            triton_load_watch.mark_serving_started()
+
+        # Snapshot allocator state while every capture-era block is still
+        # alive; damaged addresses at runtime resolve against this dump.
+        maybe_dump_memory_forensics("ready")
 
         if use_mlx():
             # MLX overlap uses mx.async_eval for CPU/GPU overlap,
@@ -3719,6 +3724,7 @@ class Scheduler(
             running_batch.filter_batch()
             if running_batch.is_empty():
                 running_batch.batch_is_full = False
+                running_batch.is_prefill_only = False
 
         if self.dllm_config is not None:
             new_batch = self.get_new_batch_dllm(running_batch)
@@ -3839,8 +3845,16 @@ class Scheduler(
             for req in ready_grammar_requests:
                 self._add_request_to_queue(req)
 
-        if self.enable_priority_preemption or self.is_hybrid_swa:
-            # Reset batch_is_full to try preemption with a prefill adder.
+        if (
+            self.enable_priority_preemption
+            or self.is_hybrid_swa
+            or (self.is_hybrid_ssm and self.tree_cache.supports_mamba())
+        ):
+            # batch_is_full is otherwise cleared only when the running batch
+            # shrinks. Preemption, SWA eviction and mamba-aware radix
+            # eviction (cached recurrent states of finished requests become
+            # evictable while the batch is unchanged) can all admit a request
+            # before that, so re-run admission every round.
             running_batch.batch_is_full = False
 
         if (
@@ -3923,7 +3937,8 @@ class Scheduler(
             prefill_tile_block_m=prefill_tile_block_m,
         )
 
-        if self.chunked_req is not None:
+        resumed_chunk = self.chunked_req is not None
+        if resumed_chunk:
             self.chunked_req.init_next_round_input()
             adder.chunked_req_limit = self.policy.shortest_prefill_chunk_limit(
                 self.chunked_req,
@@ -3932,6 +3947,29 @@ class Scheduler(
                 self.page_size,
             )
             self.chunked_req = adder.add_chunked_req(self.chunked_req)
+
+        # Mixed decode can leave less than one page even without a resumed chunk.
+        post_chunk_budget_state = adder.budget_state()
+        # NO_TOKEN takes precedence over chunk exhaustion in budget_state().
+        chunk_budget_exhausted = (
+            self.dllm_config is None
+            and adder.rem_chunk_tokens is not None
+            and adder.rem_chunk_tokens < adder.page_size
+        )
+        skip_waiting_admission = (
+            resumed_chunk and post_chunk_budget_state == AddReqResult.OTHER
+        ) or chunk_budget_exhausted
+        if skip_waiting_admission and post_chunk_budget_state == AddReqResult.NO_TOKEN:
+            if (
+                self.enable_hierarchical_cache
+                or self.enable_lmcache
+                or self.enable_unified_cache_external_linker
+            ):
+                running_batch.batch_is_full = len(adder.can_run_list) > 0 or (
+                    not running_batch.is_empty()
+                )
+            else:
+                running_batch.batch_is_full = True
 
         if self.enable_lora:
             running_loras = {
@@ -3946,12 +3984,13 @@ class Scheduler(
                     running_batch.reqs,
                 )
 
+        waiting_reqs = () if skip_waiting_admission else self.waiting_queue
         mamba_allocator = getattr(self.req_to_token_pool, "mamba_allocator", None)
         if mamba_allocator is not None:
-            mamba_allocator.alloc_group_begin(len(self.waiting_queue))
+            mamba_allocator.alloc_group_begin(len(waiting_reqs))
         buffer_pipeline = self.tree_cache.buffer_pipeline
         # Get requests from the waiting queue to a new prefill batch
-        for req in self.waiting_queue:
+        for req in waiting_reqs:
             if self.enable_lora and not self.can_schedule_lora_req(req, running_loras):
                 continue
 
@@ -4275,20 +4314,27 @@ class Scheduler(
         batch.prepare_for_decode()
         return batch
 
-    def record_batch_in_overlap(self, batch: ScheduleBatch):
-        # FIXME(lsyin): hacky way to keep a reference to avoid GPU tensors being freed by torch GC
-        # NOTE: More Reliable: record all tensors into the forward stream
-        # NOTE: - for all future tensors, we shall always read from future map
-        #       - for all non-future tensors (produced only by schedule stream),
-        #       we shall keep its reference not being release during all the forwarding pass
-        # Snapshot all fields: spec V2 rebinds seq_lens / spec_info mid-forward.
-        attr_snapshot = [
-            getattr(batch, f.name, None) for f in dataclasses.fields(batch)
-        ]
-        self.batch_record_ct = (self.batch_record_ct + 1) % 2
-        # List (not tuple) so that workers can register additional refs via
-        # GenerationBatchResult.extra_keep_alive_refs after forward returns.
-        self.batch_record_buf[self.batch_record_ct] = [batch, attr_snapshot]
+    def _snapshot_batch_for_overlap(self, batch: ScheduleBatch) -> Tuple[Any, ...]:
+        """References that must outlive this batch's asynchronous forward.
+
+        The batch plus the object currently bound to each of its dataclass
+        fields. This is a shallow reference snapshot: it preserves objects across
+        field rebinding, which ``filter_batch`` does to the mamba slot ids and
+        spec V2 does to ``seq_lens`` / ``spec_info``, but it does not copy
+        mutable objects. The caller parks the tuple on the batch's result;
+        ``process_batch_result`` drops it after the wait on ``copy_done``.
+
+        The snapshot is not blanket-recorded on the forward stream. Its lifetime
+        is bounded by the per-result completion event instead, and tensors that
+        cross onto auxiliary streams keep their own stream-lifetime mechanism.
+        """
+        # Keep schedule-stream-owned objects alive until the result completion
+        # event. Future tensors are resolved through FutureMap; non-future
+        # tensors are retained by this shallow reference snapshot.
+        return (
+            batch,
+            *(getattr(batch, f.name, None) for f in dataclasses.fields(batch)),
+        )
 
     @contextmanager
     def _forward_isolation(self, batch: ScheduleBatch, *, overlap: bool):
@@ -4301,12 +4347,11 @@ class Scheduler(
         2. Substitute sampling_info with a forward-only copy (orchestrator=None,
            shares the pre-accumulated penalty buffer) so V2's multiple init_new
            calls don't double-accumulate penalties.
-        3. (overlap=True only) Pin (batch, snapshot) into batch_record_buf
-           for 2 iters so GPU tensors in the snapshot survive the caching
-           allocator past the forward stream. Must run AFTER the sampling_info
-           swap so the forward-only copy gets pinned. The non-overlap (sync) path
-           runs on a single stream and doesn't allocate batch_record_buf, so it
-           passes overlap=False.
+        3. (overlap=True only) Yield the snapshot of GPU tensors that has to
+           outlive the forward; the caller parks it on the batch's result. Must
+           run AFTER the sampling_info swap so the forward-only copy is in it.
+           The non-overlap (sync) path runs on a single stream and needs no
+           snapshot, so it passes overlap=False and yields None.
         """
         # 1. snapshot
         snapshot_v2_full = not batch.spec_algorithm.is_none()
@@ -4321,12 +4366,11 @@ class Scheduler(
         if sched_sampling_info is not None:
             batch.sampling_info = sched_sampling_info.copy_for_forward()
 
-        # 3. pin for 2-iter tensor lifetime (overlap path only)
-        if overlap:
-            self.record_batch_in_overlap(batch)
+        # 3. snapshot for the forward's tensor lifetime (overlap path only)
+        overlap_refs = self._snapshot_batch_for_overlap(batch) if overlap else None
 
         try:
-            yield
+            yield overlap_refs
         finally:
             if snapshot_v2_full:
                 for name, value in sched_snapshot.items():
@@ -4391,7 +4435,7 @@ class Scheduler(
                     # post-forward must not un-consume staging.
                     resolve_forward_inputs(batch, self.future_map)
 
-                    with self._forward_isolation(batch, overlap=True):
+                    with self._forward_isolation(batch, overlap=True) as overlap_refs:
                         future_indices = batch.req_pool_indices
 
                         # Spec_v2 fires on_publish mid-worker (between verify and
@@ -4417,13 +4461,12 @@ class Scheduler(
                         )
                         if batch.spec_algorithm.is_none():
                             self.future_map.publish(future_indices, batch.seq_lens + 1)
-                        # Park any refs the worker wants kept alive 2 iters
-                        # (cross-stream tensor lifetime; pinned in the same
-                        # ring slot as the SB attr snapshot).
-                        if batch_result.extra_keep_alive_refs:
-                            self.batch_record_buf[self.batch_record_ct].extend(
-                                batch_result.extra_keep_alive_refs
-                            )
+                        # The result owns the snapshot from here: it sits in
+                        # result_queue until process_batch_result runs, which is
+                        # after this batch's copy_done. extra_keep_alive_refs is
+                        # already a field of the same result, so it needs no
+                        # separate parking.
+                        batch_result.overlap_keep_alive_refs = overlap_refs
                         if self.enable_unified_memory:
                             # Record a `forward_done` event after the forward (before
                             # copy_to_cpu); lazy-compaction `_flush` gates src reuse on
@@ -4619,7 +4662,11 @@ class Scheduler(
             ret = batch_result
         else:  # embedding or reward model
             if self.enable_overlap:
-                self.record_batch_in_overlap(batch)
+                # Snapshot before resolve, matching the existing embedding
+                # ordering. The individual tuple entries retain the pre-resolve
+                # field objects, while the batch object stored in the tuple
+                # observes and retains fields rebound by resolve_forward_inputs.
+                overlap_refs = self._snapshot_batch_for_overlap(batch)
                 with self.forward_stream_ctx:
                     self.forward_stream.wait_stream(self.schedule_stream)
                     resolve_forward_inputs(batch, self.future_map)
@@ -4631,7 +4678,11 @@ class Scheduler(
                         pooled_hidden_states=pooler_output.pooled_hidden_states,
                         can_run_cuda_graph=can_run_cuda_graph,
                     )
+                    # Create it here so it is recorded even for a batch with
+                    # nothing to copy; the result processor waits on it.
+                    ret.copy_done = self.device_module.Event()
                     ret.copy_to_cpu()
+                ret.overlap_keep_alive_refs = overlap_refs
             else:
                 resolve_forward_inputs(batch, self.future_map)
                 pooler_output, can_run_cuda_graph = (
@@ -4754,9 +4805,11 @@ class Scheduler(
         # Release the closure and large GPU tensors that are no longer needed.
         # The delay_sample_func closure captures forward_batch (which holds
         # sampling_info with vocab_mask) and logits_output (which holds
-        # next_token_logits). Without clearing these, they stay alive via
-        # batch_result in result_queue and batch_record_buf until the next
-        # iteration, causing a steady VRAM leak with structured output.
+        # next_token_logits). result_queue retains both until this result is
+        # processed, so without clearing them here structured output leaks VRAM
+        # steadily. The overlap snapshot on the result is a separate owner; of
+        # these it holds the forward-only sampling_info copy, not the closure or
+        # the logits.
         batch_result.delay_sample_func = None
         if batch_result.logits_output is not None:
             batch_result.logits_output.next_token_logits = None
@@ -4779,34 +4832,45 @@ class Scheduler(
             snapshot=snapshot,
         )
 
-        if batch.forward_mode.is_decode():
-            self.batch_result_processor.process_batch_result_decode(batch, result)
-        elif batch.forward_mode.is_extend():
-            if batch.is_dllm():
-                self.process_batch_result_dllm(batch, result)
-            elif self.disaggregation_mode == DisaggregationMode.PREFILL:
-                self.process_batch_result_disagg_prefill(batch, result)
-            else:
-                self.batch_result_processor.process_batch_result_prefill(batch, result)
-        elif batch.forward_mode.is_prebuilt():
-            self.batch_result_processor.process_batch_result_prebuilt(batch)
-        elif batch.forward_mode.is_idle():
-            self.batch_result_processor.process_batch_result_idle(batch, result)
+        try:
+            if batch.forward_mode.is_decode():
+                self.batch_result_processor.process_batch_result_decode(batch, result)
+            elif batch.forward_mode.is_extend():
+                if batch.is_dllm():
+                    self.process_batch_result_dllm(batch, result)
+                elif self.disaggregation_mode == DisaggregationMode.PREFILL:
+                    self.process_batch_result_disagg_prefill(batch, result)
+                else:
+                    self.batch_result_processor.process_batch_result_prefill(
+                        batch, result
+                    )
+            elif batch.forward_mode.is_prebuilt():
+                self.batch_result_processor.process_batch_result_prebuilt(batch)
+            elif batch.forward_mode.is_idle():
+                self.batch_result_processor.process_batch_result_idle(batch, result)
 
-        # Submit this batch's queued host backups before the next scheduler step.
-        self.tree_cache.flush_pending_backups()
+            # Submit this batch's queued host backups before the next scheduler step.
+            self.tree_cache.flush_pending_backups()
 
-        self._record_step_counters(batch, result)
+            self._record_step_counters(batch, result)
 
-        self.metrics_reporter.log_batch_result_stats(batch, result)
+            self.metrics_reporter.log_batch_result_stats(batch, result)
 
-        # Emit forward pass metrics (every iteration when enabled)
-        if self.enable_fpm:
-            self.metrics_reporter._emit_forward_pass_metrics(batch, result)
+            # Emit forward pass metrics (every iteration when enabled)
+            if self.enable_fpm:
+                self.metrics_reporter._emit_forward_pass_metrics(batch, result)
 
-        self._maybe_clear_mm_inputs(batch)
-        self.maybe_send_health_check_signal()
-        self.metrics_reporter.update_device_timer()
+            self._maybe_clear_mm_inputs(batch)
+            self.maybe_send_health_check_signal()
+            self.metrics_reporter.update_device_timer()
+        finally:
+            # release_keep_alive_refs waits on copy_done itself, so the snapshot
+            # outlives the forward whatever the branch above did, including a
+            # mode with no processor and a processor that raises. The processors
+            # keep their own earlier waits because they read the host copy, and
+            # process_batch_result_prefill runs free_group_begin() before its
+            # wait on purpose.
+            result.release_keep_alive_refs()
 
     def _record_step_counters(
         self, batch: ScheduleBatch, result: GenerationBatchResult
@@ -4862,7 +4926,7 @@ class Scheduler(
             )
 
     def maybe_send_health_check_signal(self):
-        if self.return_health_check_ipcs:
+        while self.return_health_check_ipcs:
             # Return some signal for the health check.
             # This is used to prevent the health check signal being blocked by long context prefill.
             # However, one minor issue is that this code path does not check the status of detokenizer manager.
@@ -5883,6 +5947,38 @@ class Scheduler(
     def maybe_sleep_on_idle(self):
         if self.idle_sleeper is not None:
             self.idle_sleeper.maybe_sleep()
+
+    def handle_mark_serving_started(self, recv_req: MarkServingStartedReqInput):
+        """Count a tokenizer worker's "warmups done" signal; arm on the last one.
+
+        Every tokenizer worker sends one signal after its own warmups, so the
+        late-load diagnostics arm only once all of them have finished, an
+        earlier worker's signal must not turn the kernels a slower worker's
+        warmup is still loading into false late loads. ``mark_serving_started``
+        is idempotent, so a surplus signal is harmless.
+        """
+        expected = triton_load_watch.expected_serving_started_signals()
+        self.serving_started_signals_received += 1
+        received = self.serving_started_signals_received
+        marked = received >= expected
+        if marked:
+            triton_load_watch.mark_serving_started()
+            if received == expected:
+                logger.info(
+                    "Serving warmups complete on all %d tokenizer worker(s); Triton "
+                    "device loads from here on are diagnosed as late loads.",
+                    expected,
+                )
+        else:
+            logger.info(
+                "Serving-started signal %d/%d received; waiting for the remaining "
+                "tokenizer worker(s) to finish their warmups.",
+                received,
+                expected,
+            )
+        return MarkServingStartedReqOutput(
+            marked=marked, signals_received=received, signals_expected=expected
+        )
 
     def handle_freeze_gc(self, recv_req: FreezeGCReq):
         """Handle freeze_gc request: freeze scheduler's GC and forward to detokenizer."""

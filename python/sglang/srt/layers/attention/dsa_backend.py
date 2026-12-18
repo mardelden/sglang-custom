@@ -86,6 +86,7 @@ from sglang.srt.layers.cp.base import get_cp_strategy
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.utils import (
+    extend_mem_profile,
     is_cuda,
     is_gfx95_supported,
     is_hip,
@@ -563,7 +564,9 @@ class DeepseekSparseAttnBackend(
         self._q8kv8_born_q_tbo = get_exec().overlap.enable_two_batch_overlap
 
         from sglang.kernels.ops.attention.flash_mla_sm120 import (
+            _flashinfer_sparse_mla_max_tokens,
             _validate_flashinfer_sparse_mla_backend,
+            create_flashinfer_sparse_mla_runner,
         )
 
         uses_flashinfer_sparse_mla = _validate_flashinfer_sparse_mla_backend(
@@ -582,6 +585,20 @@ class DeepseekSparseAttnBackend(
                     dtype=torch.uint8,
                     device=model_runner.device,
                 ),
+            )
+            max_runner_tokens = _flashinfer_sparse_mla_max_tokens(
+                chunked_prefill_size=model_runner.server_args.chunked_prefill_size,
+                max_prefill_tokens=model_runner.server_args.max_prefill_tokens,
+                context_len=model_runner.model_config.context_len,
+                max_running_requests=model_runner.max_running_requests,
+                speculative_num_draft_tokens=self.speculative_num_draft_tokens,
+            )
+            self.flashinfer_sparse_mla_runner = create_flashinfer_sparse_mla_runner(
+                qk_rope_head_dim=self.qk_rope_head_dim,
+                kv_lora_rank=self.kv_lora_rank,
+                max_num_tokens=max_runner_tokens,
+                max_num_heads=self.num_q_heads,
+                device=model_runner.device,
             )
         # Allocate global workspace buffer for TRT-LLM kernels (ragged attention on SM100/B200, or trtllm decode)
         elif self.device_sm_major >= 10 or self.dsa_decode_impl == "trtllm":
@@ -2002,12 +2019,13 @@ class DeepseekSparseAttnBackend(
                     if not layer.is_cross_attention
                     else forward_batch.encoder_out_cache_loc
                 )
-                self.token_to_kv_pool.set_mla_kv_buffer(  # type: ignore
-                    layer,
-                    cache_loc,
-                    k,
-                    k_rope,
-                )
+                with extend_mem_profile.phase("mla:kv-write"):
+                    self.token_to_kv_pool.set_mla_kv_buffer(  # type: ignore
+                        layer,
+                        cache_loc,
+                        k,
+                        k_rope,
+                    )
 
         # Use MHA kernel if in MHA_ONE_SHOT mode
         if self.use_mha:
@@ -2206,14 +2224,15 @@ class DeepseekSparseAttnBackend(
                 q_all = concat_mla_absorb_q_general(q_nope, q_rope)
             if topk_transform_method == TopkTransformMethod.RAGGED:
                 page_table_1 = topk_indices
-            return self._forward_flashinfer_sparse_mla(
-                q_all=q_all,
-                kv_cache=kv_cache,
-                page_table_1=page_table_1,
-                seq_lens=metadata.dsa_cache_seqlens_int32,
-                sm_scale=layer.scaling,
-                skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_PREFILL_THRESHOLD_SCALE_FACTOR.get(),
-            )
+            with extend_mem_profile.phase("mla:sparse-attn"):
+                return self._forward_flashinfer_sparse_mla(
+                    q_all=q_all,
+                    kv_cache=kv_cache,
+                    page_table_1=page_table_1,
+                    seq_lens=metadata.dsa_cache_seqlens_int32,
+                    sm_scale=layer.scaling,
+                    skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_PREFILL_THRESHOLD_SCALE_FACTOR.get(),
+                )
         elif dsa_impl == "flashmla_kv":
             if q_rope is not None:
                 q_all = concat_mla_absorb_q_general(q_nope, q_rope)
@@ -2916,6 +2935,7 @@ class DeepseekSparseAttnBackend(
             indices=page_table_1,
             seq_lens=seq_lens,
             workspace_buffer=self.workspace_buffer,
+            runner=self.flashinfer_sparse_mla_runner,
             page_size=self.real_page_size,
             kv_cache_dim=self.kv_cache_dim,
             qk_nope_head_dim=self.qk_nope_head_dim,

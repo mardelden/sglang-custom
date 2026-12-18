@@ -12,6 +12,7 @@ from sglang.srt.model_executor.graph_memory_usage import (
     merge_graph_time_usage,
 )
 from sglang.srt.runtime_context import get_disagg, get_exec, get_memory, get_schedule
+from sglang.srt.speculative.spec_utils import get_plan_stream
 
 if TYPE_CHECKING:
     from sglang.srt.managers.tp_worker import TpModelWorker
@@ -53,6 +54,36 @@ def _can_pack_hicache_mtp(
     return is_nextn_mtp or is_dspark_dsv4
 
 
+def _hicache_mla_rows_match(target_pool, draft_pools) -> bool:
+    from sglang.srt.mem_cache.memory_pool import (
+        HybridLinearKVPool,
+        MLATokenToKVPool,
+        MLATokenToKVPoolFP4,
+    )
+
+    def unwrap(pool):
+        return pool.full_kv_pool if isinstance(pool, HybridLinearKVPool) else pool
+
+    target_pool = unwrap(target_pool)
+    draft_pools = tuple(map(unwrap, draft_pools))
+    if any(
+        isinstance(pool, MLATokenToKVPoolFP4) for pool in (target_pool, *draft_pools)
+    ):
+        raise NotImplementedError(
+            "HiCache does not support FP4 MLA KV rows and their separate scale buffers."
+        )
+    if not isinstance(target_pool, MLATokenToKVPool):
+        return True
+    # Packed MLA host layers share one element type and row stride. Separate
+    # draft KV precision can change both, even for the model's own MTP layer.
+    return all(
+        isinstance(pool, MLATokenToKVPool)
+        and pool.store_dtype == target_pool.store_dtype
+        and pool.kv_cache_dim == target_pool.kv_cache_dim
+        for pool in draft_pools
+    )
+
+
 class EagleDraftWorkerBase(ABC):
     # topk=1 chain constants for draft_forward's fast path; None when topk > 1.
     _topk1_parents_prealloc: Optional[torch.Tensor] = None
@@ -61,6 +92,42 @@ class EagleDraftWorkerBase(ABC):
     def __init__(self) -> None:
         self._specialized_graph_memory_usage: dict[str, float] = {}
         self._specialized_graph_time_usage: dict[str, float] = {}
+
+    def _init_handoff_events(self) -> None:
+        self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
+        # Keep handoff events outside captured graphs; per-kind rings avoid
+        # re-recording an event with a pending wait.
+        handoff_ring_size = 8
+        if self.plan_stream is not None:
+            event_cls = torch.get_device_module(self.device).Event
+            self._verify_handoff_events = [
+                event_cls() for _ in range(handoff_ring_size)
+            ]
+            self._draft_extend_handoff_events = [
+                event_cls() for _ in range(handoff_ring_size)
+            ]
+        else:
+            self._verify_handoff_events = []
+            self._draft_extend_handoff_events = []
+        self._verify_handoff_index = 0
+        self._draft_extend_handoff_index = 0
+        self._pending_verify_handoff_event = None
+
+    def _record_handoff_event(self, kind: str, stream):
+        if self.plan_stream is None:
+            return None
+        if kind == "verify":
+            events = self._verify_handoff_events
+            index = self._verify_handoff_index
+            self._verify_handoff_index += 1
+        else:
+            assert kind == "draft_extend"
+            events = self._draft_extend_handoff_events
+            index = self._draft_extend_handoff_index
+            self._draft_extend_handoff_index += 1
+        event = events[index % len(events)]
+        event.record(stream)
+        return event
 
     @abstractmethod
     def draft():
@@ -274,11 +341,22 @@ class BaseSpecWorker(ABC):
             )
 
         if _can_pack_hicache_mtp(spec_algorithm, draft_runners):
-            target_model_runner.mtp_draft_device_pools = draft_pools
-            return HiCacheDraftPlan(
-                mode=HiCacheDraftMode.PACKED,
-                device_pools=draft_pools,
-            )
+            if _hicache_mla_rows_match(
+                target_model_runner.token_to_kv_pool, draft_pools
+            ):
+                target_model_runner.mtp_draft_device_pools = draft_pools
+                return HiCacheDraftPlan(
+                    mode=HiCacheDraftMode.PACKED,
+                    device_pools=draft_pools,
+                )
+            if len(draft_pools) > 1:
+                # The sidecar builder supports one runner. Do not silently
+                # omit later MTP depths through the legacy first-runner plan.
+                raise NotImplementedError(
+                    "HiCache with multiple MTP draft runners requires matching "
+                    "target and draft MLA KV row dimensions and storage dtypes. "
+                    "The sidecar fallback supports one draft runner."
+                )
 
         if get_memory().enable_unified_cache_external_linker:
             raise NotImplementedError(

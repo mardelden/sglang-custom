@@ -6,6 +6,7 @@ from sglang.srt.configs.model_config import (
     AttentionArch,
     ModelConfig,
     _quant_config_to_dict,
+    resolve_spec_hidden_size,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -28,6 +29,32 @@ def _make_text_config(**overrides):
 
 
 class TestModelConfigShapes(CustomTestCase):
+    def test_spec_hidden_width_preserves_model_boundary_contracts(self):
+        for arch in ("DeepseekV4ForCausalLM", "DeepseekV4ForCausalLMNextN"):
+            with self.subTest(arch=arch):
+                config = SimpleNamespace(architectures=[arch])
+                self.assertEqual(
+                    resolve_spec_hidden_size(config, 4096, 4), (16384, 16384)
+                )
+        hy_v4 = SimpleNamespace(architectures=["HYV4ForCausalLM"])
+        self.assertEqual(resolve_spec_hidden_size(hy_v4, 4096, 4), (4096, None))
+        for wrapped in (False, True):
+            for mhc in (False, True):
+                with self.subTest(wrapped=wrapped, mhc=mhc):
+                    text = SimpleNamespace(model_type="glm5_next_text", mhc=mhc)
+                    config = (
+                        SimpleNamespace(model_type="glm5_next", text_config=text)
+                        if wrapped
+                        else text
+                    )
+                    self.assertEqual(
+                        resolve_spec_hidden_size(config, 4096, 4),
+                        (4096, 16384 if mhc else None),
+                    )
+                    self.assertEqual(
+                        resolve_spec_hidden_size(config, 4096, 1), (4096, None)
+                    )
+
     def _derive_shapes(self, text_config):
         model_config = ModelConfig.__new__(ModelConfig)
         model_config.hf_config = text_config

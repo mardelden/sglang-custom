@@ -290,6 +290,19 @@ def is_qwen4_exp(config) -> bool:
 def resolve_spec_hidden_size(
     hf_config, hidden_size: int, hc_mult: int
 ) -> tuple[int, Optional[int]]:
+    text_config = getattr(hf_config, "text_config", hf_config)
+    if (
+        getattr(hf_config, "model_type", None) == "glm5_next"
+        or getattr(text_config, "model_type", None) == "glm5_next_text"
+    ):
+        # GLM collapses the target stream before NEXTN, but graph scratch still
+        # needs the flattened width when the target uses mHC.
+        hc_hidden_size = (
+            hidden_size * hc_mult
+            if hc_mult > 1 and getattr(text_config, "mhc", False)
+            else None
+        )
+        return hidden_size, hc_hidden_size
     # DSV4 and Qwen4-Exp carry the hc-flattened stream across the target->draft
     # boundary; other hc models (hy_v4) collapse to hidden_size first.
     if hc_mult <= 1 or not (is_deepseek_v4(hf_config) or is_qwen4_exp(hf_config)):
@@ -1377,19 +1390,9 @@ class ModelConfig:
             self.num_key_value_heads = self.num_attention_heads
         self.hidden_size = self.hf_text_config.hidden_size
         hc_mult = getattr(self.hf_text_config, "hc_mult", 1)
-        is_glm5_next = getattr(self.hf_config, "model_type", None) == "glm5_next" or (
-            getattr(self.hf_text_config, "model_type", None) == "glm5_next_text"
+        self.spec_hidden_size, self.hc_hidden_size = resolve_spec_hidden_size(
+            self.hf_config, self.hidden_size, hc_mult
         )
-        if is_glm5_next and not getattr(self.hf_text_config, "mhc", False):
-            hc_mult = 1
-        if is_glm5_next:
-            # mHC-flattened hidden size; None when not running an mHC model.
-            self.hc_hidden_size = self.hidden_size * hc_mult if hc_mult > 1 else None
-            self.spec_hidden_size = self.hidden_size
-        else:
-            self.spec_hidden_size, self.hc_hidden_size = resolve_spec_hidden_size(
-                self.hf_config, self.hidden_size, hc_mult
-            )
         self.num_hidden_layers = self.hf_text_config.num_hidden_layers
         self.num_attention_layers = self.num_hidden_layers
         if "LongcatFlashForCausalLM" in self.hf_config.architectures:

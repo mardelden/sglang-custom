@@ -80,6 +80,12 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
         self._debug_eager = debug_eager
         self._shared_output_buffer: Optional[Any] = None
         self._precarve = GraphPoolPrecarve()
+        self._shape_output_buffers: Dict[Any, Any] = {}
+        # Ragged KDA/DSA experiments may capture several request-axis shapes
+        # in one runner.  Keep their CUDA graph pools disjoint: CUDA's shared
+        # pool can legally alias allocations across graphs, but BCG break
+        # bridges are eager between segments and need per-shape addresses.
+        self._shape_pools: Dict[Any, Any] = {}
         self._memory_saver_adapter: Optional[Any] = TorchMemorySaverAdapter.create(
             enable=enable_memory_saver
             and get_bool_env_var("SGLANG_MEMORY_SAVER_CUDA_GRAPH")
@@ -99,6 +105,7 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
         set_graph_pool_id(self._pool)
         self._capture_stream = stream
         self._shared_output_buffer = None
+        self._shape_output_buffers.clear()
         self.begin_cuda_graph_capture()
         try:
             with self.replay_session():
@@ -130,20 +137,33 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
             eager_on_graph(True)(forward_fn) if self._debug_eager else forward_fn
         )
         size = shape_key.size
-        if self._shared_output_buffer is None:
-            capacity_rows = self._cuda_graph_runner.cuda_graph_output_capacity_rows(
-                warmup_out
-            )
-            if capacity_rows is None:
-                capacity_rows = size
-            self._shared_output_buffer = self._alloc_full_buffer(
-                warmup_out, capacity_rows
-            )
+        capacity_rows = self._cuda_graph_runner.cuda_graph_output_capacity_rows(warmup_out)
+        if capacity_rows is None:
+            capacity_rows = size
+        is_ragged_variant = isinstance(
+            shape_key.variant_label, str
+        ) and shape_key.variant_label.startswith("bcg_bs_")
+        capture_pool = self._pool
+        if is_ragged_variant:
+            capture_pool = self._device_module.graph_pool_handle()
+            self._shape_pools[shape_key] = capture_pool
+        # Route NCCL registrations to this shape's graph pool, including when
+        # a non-ragged capture follows a ragged capture in the same session.
+        set_graph_pool_id(capture_pool)
+        if is_ragged_variant:
+            # Allocate and retain a distinct default-allocator output buffer.
+            # This allocation happens outside graph capture, not in its pool.
+            output_buffer = self._alloc_full_buffer(warmup_out, capacity_rows)
+            self._shape_output_buffers[shape_key] = output_buffer
+        else:
+            if self._shared_output_buffer is None:
+                self._shared_output_buffer = self._alloc_full_buffer(warmup_out, capacity_rows)
+            output_buffer = self._shared_output_buffer
         with (
             graph_pool_capture_scope(),
             BreakableCUDAGraphCapture(
                 cuda_graph=graph,
-                pool=self._pool,
+                pool=capture_pool,
                 stream=self._capture_stream,
                 barrier_fn=self._tp_group.barrier,
             ),
@@ -151,9 +171,9 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
             self._precarve.mint()
             out = captured_fn()
             out_rows = self._output_rows(out, size)
-            self._copy_output_to_buffer(out, self._shared_output_buffer, out_rows)
+            self._copy_output_to_buffer(out, output_buffer, out_rows)
 
-        stored = self._slice_output(self._shared_output_buffer, out_rows)
+        stored = self._slice_output(output_buffer, out_rows)
         self._graphs[shape_key] = graph
         self._outputs[shape_key] = stored
         # CUDA graphs retain tensor addresses, not Python tensor lifetimes.
@@ -276,3 +296,5 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
         self._capture_inputs.clear()
         self._pool = None
         self._shared_output_buffer = None
+        self._shape_output_buffers.clear()
+        self._shape_pools.clear()

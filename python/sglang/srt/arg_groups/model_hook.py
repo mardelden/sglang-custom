@@ -41,6 +41,7 @@ from sglang.srt.runtime_context import derive_attention_widths, get_platform
 from sglang.srt.utils.common import (
     get_quantization_config,
     is_mps,
+    is_sm120_supported,
     parse_connector_type,
 )
 
@@ -81,6 +82,21 @@ def _rocm_fp8_wo_a_supported() -> bool:
         return is_wo_a_fp8_mxscale_supported()
     except Exception:  # pragma: no cover - env-dependent
         return False
+
+
+def _apply_glm5_next_sm120_defaults(model_arch: str) -> None:
+    """Disable the DeepGEMM-only HC prenorm on consumer Blackwell.
+
+    ``Glm5NextForConditionalGeneration`` uses the same mHC implementation as
+    DeepSeek V4, but it is not covered by the DeepSeek-V4-specific SM120 hook
+    below.  DeepGEMM is intentionally unavailable on SM120 because the device
+    lacks TMEM/tcgen05; leaving its independent HC-prenorm flag enabled reaches
+    ``tf32_hc_prenorm_gemm`` with no imported ``deep_gemm`` module on the first
+    forward pass.  Keep the rest of the GLM defaults intact and select the
+    supported TileLang mHC fallback by disabling only that optimization.
+    """
+    if model_arch == "Glm5NextForConditionalGeneration" and is_sm120_supported():
+        envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.set(False)
 
 
 def _probe_wo_a_weight_dtype(model_config: Any, download_dir: str | None) -> str | None:
@@ -163,6 +179,7 @@ def handle_model_specific_adjustments(server_args: Any):
     model_config = model_config_of(server_args)
     hf_config = model_config.hf_config
     model_arch = hf_config.architectures[0]
+    _apply_glm5_next_sm120_defaults(model_arch)
 
     if model_arch == "InternS2MobiusForConditionalGeneration":
         unsupported = []

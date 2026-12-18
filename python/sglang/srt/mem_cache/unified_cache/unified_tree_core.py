@@ -1398,6 +1398,12 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
     def _split_node(
         self, key: RadixKey, child: UnifiedTreeNode, split_len: int
     ) -> tuple[UnifiedTreeNode, Optional[CacheAction | ComponentAction]]:
+        # Matching and transfer-span splits must preserve complete tree pages.
+        # Reject malformed splits before registering nodes or mutating pointers.
+        assert 0 < split_len < len(child.key) and split_len % self.page_size == 0, (
+            f"invalid radix split: {split_len=}, {self.page_size=}, "
+            f"child_key_len={len(child.key)}"
+        )
         new_node = self._new_node(priority=child.priority)
         new_node.children = {key[split_len:].child_key(self.page_size): child}
         new_node.parent = child.parent
@@ -1430,7 +1436,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
         for component in self.components:
             component.redistribute_on_node_split(new_parent=new_node, child=child)
-        new_node.parent.children[key.child_key(self.page_size)] = new_node
+        new_node.parent.children[new_node.key.child_key(self.page_size)] = new_node
 
         # A split of a backuped node tells the cache to fix its publish list.
         action: Optional[CacheAction | ComponentAction] = None

@@ -51,6 +51,9 @@ _validate_mamba_replay_state_indices = (
 
 
 class MambaAttnBackendBase(AttentionBackend):
+    # Recurrent backends must explicitly opt in after their graph metadata
+    # loader is proven independent of live conv/SSM state.
+    supports_overlap_plan_stream_graph_load: bool = False
     supports_mis: bool = False
 
     @classmethod
@@ -277,6 +280,11 @@ class MambaAttnBackendBase(AttentionBackend):
                     if retrieve_next_token is not None:
                         retrieve_parent_token = torch.empty_like(retrieve_next_token)
             else:
+                # extend_start_loc / extend_seq_lens are the device cumsum and
+                # H2D copy of the host list that forward_batch.extend_seq_lens_cpu
+                # mirrors (ForwardBatch.init_new, compute_position), so this
+                # query_start_loc and that list describe the same boundaries;
+                # the KDA blocked extend relies on that without a device sync.
                 query_start_loc = torch.empty(
                     (bs + 1,), dtype=torch.int32, device=self.device
                 )
@@ -1155,6 +1163,8 @@ class Mamba2AttnBackend(MambaAttnBackendBase):
 class HybridLinearAttnBackend(AttentionBackend):
     """Manages a full and linear attention backend"""
 
+    supports_overlap_plan_stream_graph_load: bool = False
+
     def __init__(
         self,
         full_attn_backend: AttentionBackend,
@@ -1176,6 +1186,13 @@ class HybridLinearAttnBackend(AttentionBackend):
         self.extend_dummy_seqs_capped_by_req_pool = getattr(
             full_attn_backend, "extend_dummy_seqs_capped_by_req_pool", False
         ) or getattr(linear_attn_backend, "extend_dummy_seqs_capped_by_req_pool", False)
+        self.supports_overlap_plan_stream_graph_load = bool(
+            getattr(
+                linear_attn_backend,
+                "supports_overlap_plan_stream_graph_load",
+                False,
+            )
+        )
 
     @property
     def data_type(self):

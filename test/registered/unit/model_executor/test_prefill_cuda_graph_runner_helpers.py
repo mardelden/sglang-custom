@@ -94,6 +94,7 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
         fill(pp_proxy_tensors=full_proxy)
 
         runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner._bcg_ragged_shapes = False
         runner.buffers = buffers
         runner.model_runner = SimpleNamespace(
             pp_group=SimpleNamespace(is_first_rank=False)
@@ -134,6 +135,7 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
 
     def test_finalize_pp_proxy_trims_padded_token_rows(self):
         runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner._bcg_ragged_shapes = False
         runner.raw_num_tokens = 3
         output = PPProxyTensors({"hidden_states": torch.arange(10).reshape(5, 2)})
         trimmed = runner._finalize_execute_output(output)
@@ -347,6 +349,7 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
 
     def test_pipeline_proxy_output_is_supported(self):
         runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner._bcg_ragged_shapes = False
         runner.raw_num_tokens = 3
         output = PPProxyTensors({"hidden_states": torch.zeros((8, 8))})
 
@@ -363,6 +366,7 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
         )
 
         runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner._bcg_ragged_shapes = False
         runner._is_full_backend = False
         runner._input_embeds_arg_idx = None
         runner.buffer_registry = SimpleNamespace(has_slot=lambda _name: False)

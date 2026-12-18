@@ -131,10 +131,24 @@ def maybe_detect_oob(indices: Optional[torch.Tensor], low: int, high: int, msg: 
         return
     if indices is None or indices.numel() == 0:
         return
-    torch._assert_async(
-        indices.min() >= low,
-        f"index < {low} (negative / unmasked sentinel?): {msg}",
-    )
+    # Slot allocators reserve physical index 0 for padded CUDA-graph work.  Keep
+    # negative and reserved-zero failures distinct when callers require a real
+    # slot (low == 1); otherwise the first allocator corruption report only says
+    # ``index < 1`` and cannot tell an unmasked -1 sentinel from an unwritten 0.
+    if low == 1:
+        torch._assert_async(
+            indices.min() >= 0,
+            f"index < 0 (negative / unmasked sentinel?): {msg}",
+        )
+        torch._assert_async(
+            (indices != 0).all(),
+            f"index == 0 (reserved / unwritten slot?): {msg}",
+        )
+    else:
+        torch._assert_async(
+            indices.min() >= low,
+            f"index < {low} (negative / unmasked sentinel?): {msg}",
+        )
     torch._assert_async(
         indices.max() < high,
         f"index >= {high} (out of range): {msg}",
@@ -159,6 +173,61 @@ def maybe_detect_kernel_facing_loc(
     torch._assert_async(
         (indices % (page_size * blocks_per_page) < page_size).all(),
         f"write loc outside the kernel-facing id space (virtual ids?): {msg}",
+    )
+
+
+def maybe_sync_detect_oob(
+    indices: Optional[torch.Tensor], low: int, high: int, msg: str
+) -> None:
+    """Diagnostic-only synchronous index check with exact offending values.
+
+    This is intentionally gated by the same legacy async-assert switch and is
+    suitable only at low-frequency lifecycle boundaries. Unlike
+    :func:`maybe_detect_oob`, it names the exact boundary immediately instead
+    of surfacing at a later CUDA synchronization point.
+    """
+    if not envs.SGLANG_ENABLE_ASYNC_ASSERT.get():
+        return
+    if indices is None or indices.numel() == 0:
+        return
+
+    flat = indices.reshape(-1)
+    minimum = int(flat.min().item())
+    maximum = int(flat.max().item())
+    invalid = (flat < low) | (flat >= high)
+    if not bool(invalid.any().item()):
+        return
+
+    try:
+        all_positions = torch.nonzero(invalid, as_tuple=False).reshape(-1)
+        invalid_count = all_positions.numel()
+        positions = all_positions[:8]
+        tail_positions = all_positions[-8:] if invalid_count > 8 else None
+        positions_list = positions.detach().cpu().tolist()
+        values = flat[positions].detach().cpu().tolist()
+        tail_positions_list = (
+            tail_positions.detach().cpu().tolist()
+            if tail_positions is not None
+            else None
+        )
+        tail_values = (
+            flat[tail_positions].detach().cpu().tolist()
+            if tail_positions is not None
+            else None
+        )
+    except RuntimeError as error:
+        invalid_count = "unavailable"
+        positions_list = f"unavailable ({type(error).__name__})"
+        values = f"unavailable ({type(error).__name__})"
+        tail_positions_list = None
+        tail_values = None
+    raise AssertionError(
+        f"index outside [{low}, {high}) at {msg}: "
+        f"dtype={flat.dtype} numel={flat.numel()} min={minimum} max={maximum} "
+        f"invalid_count={invalid_count} "
+        f"positions={positions_list} values={values} "
+        f"tail_positions={tail_positions_list} "
+        f"tail_values={tail_values}"
     )
 
 

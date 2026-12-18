@@ -23,6 +23,7 @@ from sglang.kernels.ops.memory.allocator import (
     alloc_decode_kernel,
     alloc_extend_kernel,
 )
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
 from sglang.srt.utils import (
     get_bool_env_var,
@@ -30,6 +31,7 @@ from sglang.srt.utils import (
     is_hip,
     next_power_of_2,
 )
+from sglang.srt.utils.async_probe import maybe_detect_oob, maybe_sync_detect_oob
 
 _is_hip = is_hip()
 
@@ -132,6 +134,9 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         super().__init__(size, page_size, dtype, device, kvcache, need_sort)
         self.num_pages = size // page_size
         self.debug_mode = get_bool_env_var("SGLANG_DEBUG_MEMORY_POOL")
+        self._debug_free_pages_snapshot = None
+        self._debug_free_pages_metadata = None
+        self._debug_free_pages_boundary = None
 
         # Pre-warm the torch.unique used by free(): on ROCm the first call
         # JIT-compiles rocPRIM sort/unique kernels and costs ~200ms.
@@ -150,14 +155,8 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
     def get_all_free_pages(self):
         return torch.cat((self.free_pages, *self.staged_pages))
 
-    def merge_and_sort_free(self):
-        if not self.staged_pages:
-            return
-        self.free_pages, _ = torch.sort(self.get_all_free_pages())
-        self.staged_pages = []
-        self.num_staged_pages = 0
-
     def alloc(self, need_size: int):
+        self._debug_check_free_pages("before alloc")
         # page-aligned allocation, returning contiguous indices of pages
         if self.debug_mode:
             assert need_size % self.page_size == 0, (
@@ -172,6 +171,7 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
 
         out_pages = self.free_pages[:num_pages]
         self.free_pages = self.free_pages[num_pages:]
+        self._debug_capture_free_pages("after alloc")
 
         out_indices = (
             out_pages[:, None] * self.page_size
@@ -190,6 +190,24 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         extend_num_tokens: int,
         num_new_pages: int = None,
     ):
+        self._debug_check_free_pages("before alloc_extend")
+        # Keep the three inputs to alloc_extend_kernel independently attributable
+        # under the legacy async-assert diagnostic. A negative output can come
+        # from a stale prefix tail, a poisoned free-page list, or an incomplete
+        # kernel store; checking only the eventual KV write cannot distinguish
+        # those cases.
+        maybe_detect_oob(
+            last_loc[prefix_lens > 0],
+            1,
+            self.size + self.page_size,
+            "PagedTokenToKVPoolAllocator.alloc_extend last_loc",
+        )
+        maybe_detect_oob(
+            self.free_pages,
+            1,
+            self.num_pages + 1,
+            "PagedTokenToKVPoolAllocator.alloc_extend free_pages",
+        )
         if self.debug_mode:
             assert torch.all(
                 (last_loc + 1) % self.page_size == prefix_lens % self.page_size
@@ -212,6 +230,12 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             next_power_of_2(bs),
             self.page_size,
         )
+        maybe_detect_oob(
+            out_indices,
+            1,
+            self.size + self.page_size,
+            "PagedTokenToKVPoolAllocator.alloc_extend output",
+        )
 
         if self.debug_mode:
             assert len(torch.unique(out_indices)) == len(out_indices)
@@ -226,6 +250,7 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             return None
 
         self.free_pages = self.free_pages[num_new_pages:]
+        self._debug_capture_free_pages("after alloc_extend")
         return out_indices
 
     def alloc_decode(
@@ -234,6 +259,7 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         seq_lens_cpu: torch.Tensor,
         last_loc: torch.Tensor,
     ):
+        self._debug_check_free_pages("before alloc_decode")
         if self.debug_mode:
             assert torch.all(
                 (last_loc + 2) % self.page_size == seq_lens % self.page_size
@@ -265,11 +291,25 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             return None
 
         self.free_pages = self.free_pages[num_new_pages:]
+        self._debug_capture_free_pages("after alloc_decode")
         return out_indices
 
     def free(self, free_index: torch.Tensor):
         if free_index.numel() == 0:
             return
+
+        maybe_sync_detect_oob(
+            free_index,
+            1,
+            self.size + self.page_size,
+            "PagedTokenToKVPoolAllocator.free input",
+        )
+        maybe_detect_oob(
+            free_index,
+            1,
+            self.size + self.page_size,
+            "PagedTokenToKVPoolAllocator.free input",
+        )
 
         if self.free_group is None:
             self._release_page_ids(torch.unique(free_index // self.page_size))
@@ -284,6 +324,19 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         make ``free_index[::page_size]`` hit each page once; no torch.unique sync."""
         if free_index.numel() == 0:
             return
+
+        maybe_sync_detect_oob(
+            free_index,
+            1,
+            self.size + self.page_size,
+            "PagedTokenToKVPoolAllocator.free_segment input",
+        )
+        maybe_detect_oob(
+            free_index,
+            1,
+            self.size + self.page_size,
+            "PagedTokenToKVPoolAllocator.free_segment input",
+        )
 
         ps = self.page_size
         assert start_pos % ps == 0, f"segment start {start_pos} is not page-aligned"
@@ -315,11 +368,101 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         assert len(torch.unique(pages)) == len(pages)
 
     def _release_page_ids(self, *page_ids: torch.Tensor):
+        self._debug_check_free_pages("before release")
         if self.need_sort:
             self.staged_pages.extend(page_ids)
             self.num_staged_pages += sum(ids.numel() for ids in page_ids)
         else:
             self.free_pages = torch.cat((*page_ids, self.free_pages))
+        self._debug_capture_free_pages("after release")
+
+    def merge_and_sort_free(self):
+        self._debug_check_free_pages("before merge")
+        if self.staged_pages:
+            self.free_pages, _ = torch.sort(self.get_all_free_pages())
+            self.staged_pages = []
+            self.num_staged_pages = 0
+        self._debug_capture_free_pages("after merge")
+
+    @staticmethod
+    def _debug_pages_metadata(pages: torch.Tensor) -> tuple[int, int, int, int, int]:
+        storage = pages.untyped_storage()
+        return (
+            pages.numel(),
+            pages.data_ptr(),
+            storage.data_ptr(),
+            pages.storage_offset(),
+            storage.nbytes(),
+        )
+
+    @staticmethod
+    def _debug_sync_pages(pages: torch.Tensor) -> None:
+        if pages.is_cuda:
+            torch.cuda.synchronize(pages.device)
+
+    def _debug_check_pages_in_range(self, pages: torch.Tensor, boundary: str) -> None:
+        try:
+            maybe_sync_detect_oob(
+                pages,
+                1,
+                self.num_pages + 1,
+                f"PagedTokenToKVPoolAllocator.free_pages at {boundary}",
+            )
+        except AssertionError as error:
+            from sglang.srt.layers.attention.dsa.graph_buffer_lifetime import (
+                describe_graph_buffer_overlap,
+            )
+
+            raise AssertionError(
+                f"{error} dsa_graph_buffers={describe_graph_buffer_overlap(pages)}"
+            ) from error
+
+    def _debug_check_free_pages(self, boundary: str) -> None:
+        if not envs.SGLANG_ENABLE_ASYNC_ASSERT.get():
+            return
+        pages = self.free_pages
+        self._debug_sync_pages(pages)
+        self._debug_check_pages_in_range(pages, boundary)
+        expected = self._debug_free_pages_snapshot
+        if expected is None:
+            return
+        metadata = self._debug_pages_metadata(pages)
+        if metadata == self._debug_free_pages_metadata and torch.equal(pages, expected):
+            return
+        if pages.numel() == expected.numel():
+            positions = torch.nonzero(
+                pages.reshape(-1) != expected.reshape(-1), as_tuple=False
+            ).reshape(-1)[:8]
+            old_values = expected.reshape(-1)[positions].detach().cpu().tolist()
+            new_values = pages.reshape(-1)[positions].detach().cpu().tolist()
+            positions = positions.detach().cpu().tolist()
+        else:
+            positions = []
+            old_values = []
+            new_values = []
+        from sglang.srt.layers.attention.dsa.graph_buffer_lifetime import (
+            describe_graph_buffer_overlap,
+        )
+
+        raise AssertionError(
+            "page allocator state changed between operations: "
+            f"previous={self._debug_free_pages_boundary} current={boundary} "
+            f"before={self._debug_free_pages_metadata} after={metadata} "
+            f"positions={positions} old_values={old_values} "
+            f"new_values={new_values} "
+            f"dsa_graph_buffers={describe_graph_buffer_overlap(pages)}"
+        )
+
+    def _debug_capture_free_pages(self, boundary: str) -> None:
+        if not envs.SGLANG_ENABLE_ASYNC_ASSERT.get():
+            return
+        pages = self.free_pages
+        self._debug_sync_pages(pages)
+        self._debug_check_pages_in_range(pages, boundary)
+        self._debug_free_pages_snapshot = pages.detach().clone()
+        self._debug_free_pages_metadata = self._debug_pages_metadata(pages)
+        self._debug_free_pages_boundary = boundary
+        self._debug_sync_pages(self._debug_free_pages_snapshot)
 
     def free_group_begin(self):
         super().free_group_begin()
@@ -344,6 +487,8 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         # need_sort only: freed pages wait here, unsorted, until an alloc runs short.
         self.staged_pages: list[torch.Tensor] = []
         self.num_staged_pages = 0
+        self.release_pages = torch.empty((0,), dtype=torch.int64, device=self.device)
+        self._debug_capture_free_pages("after clear")
 
     def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
         return self._kvcache.get_cpu_copy(

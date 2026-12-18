@@ -143,15 +143,28 @@ def _glm_processor_resize_budget(processor):
     }
 
 
-def _glm_effective_presize_budget(video_config, effective_max_image_tokens):
+def _glm_effective_presize_budget(
+    video_config,
+    effective_max_image_tokens,
+    *,
+    effective_frame_count=None,
+    total_frame_count=None,
+):
     budget = video_config.get("_presize_budget") if video_config else None
     if not budget or effective_max_image_tokens is None:
         return video_config
     config = dict(video_config)
-    config["_presize_budget"] = {
+    effective_budget = {
         **budget,
         "max_pixels": int(effective_max_image_tokens) * budget["pixels_per_token"],
     }
+    if effective_frame_count is not None:
+        if not total_frame_count or total_frame_count < effective_frame_count:
+            raise ValueError("total_frame_count must be at least effective_frame_count")
+        effective_budget["min_pixels"] = math.ceil(
+            budget["min_pixels"] * effective_frame_count / total_frame_count
+        )
+    config["_presize_budget"] = effective_budget
     return config
 
 
@@ -178,8 +191,12 @@ def _hf_sample_frame_indices(
         fps=float(fps),
         duration=float(duration),
     )
-    indices = sample_frames(metadata, fps=video_config.get("fps"))
-    return [int(index) for index in indices]
+    indices = [
+        int(index) for index in sample_frames(metadata, fps=video_config.get("fps"))
+    ]
+    if len(indices) & 1:
+        indices.append(indices[-1])
+    return indices
 
 
 def glm_sample_frame_indices(
@@ -190,7 +207,7 @@ def glm_sample_frame_indices(
     target_fps=None,
     max_frame_count=None,
 ):
-    """Fallback sampler for processors without sample_frames or when max_frames is requested."""
+    """Mirror HF's sequential sampler so EPD stays byte-identical, then preserve temporal pairs."""
     if total_frames <= 0:
         return []
     target_fps = GLM_VIDEO_DEFAULT_FPS if target_fps is None else float(target_fps)
@@ -610,9 +627,7 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
                     close = getattr(video, "close", None)
                     if callable(close):
                         close()
-            base_output.videos, metadata = map(list, zip(*videos_processed))
-            if metadata and all(item is not None for item in metadata):
-                video_metadata = metadata
+            base_output.videos, video_metadata = map(list, zip(*videos_processed))
 
         combine_kwargs = {}
         if video_metadata is not None:

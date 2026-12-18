@@ -14,6 +14,7 @@ from sglang.srt.arg_groups.overrides import (
     resolving_view,
 )
 from sglang.srt.connector import ConnectorType
+from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import (
     ALLOWED_BACKENDS_PER_PHASE,
     Backend,
@@ -288,9 +289,10 @@ def disable_breakable_cudagraph_if_incompatible(server_args: Any):
     rules = [
         (
             "KDA hybrid linear attention",
-            # GLM-5.3 Flash supports explicit BCG opt-in, but stays off by
-            # default like other KDA models. Explicit backends skip these rules.
-            lambda: uses_kda_attention(model_config_of(server_args).hf_config),
+            lambda: (
+                uses_kda_attention(model_config_of(server_args).hf_config)
+                and not envs.SGLANG_BCG_RAGGED_SHAPES.get()
+            ),
         ),
         # DSV4 is BCG-compatible but introduces heavy memory pressure: the
         # c4 indexer scratch is pinned in the capture pool and OOMs. Disable.
