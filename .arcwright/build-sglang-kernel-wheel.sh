@@ -12,8 +12,9 @@ TORCH_CMAKE="$("$VENV/bin/python" -c 'import torch; print(torch.utils.cmake_pref
 # sm_120a: 3) in parallel to fill the remaining cores. --threads changes only
 # how nvcc schedules its per-arch passes, not the code it emits.
 MEM_GIB=$(( $(awk '/MemTotal/ {print $2}' /proc/meminfo) / 1048576 ))
-# Job 83a5f048 measured ~2.6 GB per nvcc job (6 jobs = 15.9 GB of 16 GiB, thrashing).
-JOBS=$(( (MEM_GIB - 2) / 3 )); [ "$JOBS" -ge 1 ] || JOBS=1
+# Job 6f926c14 (4 jobs on 15 GiB) had cicc OOM-killed on the CUTLASS FP8 units
+# (es_fp8_blockwise.cu, fp8_gemm_kernel.cu): those need ~7 GiB each in cicc.
+JOBS=$(( (MEM_GIB - 2) / 7 )); [ "$JOBS" -ge 1 ] || JOBS=1
 # One gencode per compile (SM120-only, below), so nvcc --threads has nothing to split.
 THREADS=1
 export CMAKE_BUILD_PARALLEL_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL:-$JOBS}"
