@@ -884,8 +884,14 @@ class AnthropicServing:
             self.openai_serving_chat.apply_reasoning_enabled(chat_request, enabled)
 
         # Claude 4.7 ``output_config``: map ``effort`` onto the OpenAI
-        # ``reasoning_effort`` knob. ``xhigh`` collapses to ``max`` because
-        # the OpenAI Literal does not include the Anthropic-only ``xhigh``.
+        # ``reasoning_effort`` knob. The value is forwarded unchanged:
+        # ``ReasoningEffortTier`` covers the same tiers Anthropic sends
+        # (``xhigh`` included), so there is nothing to translate. Whether a
+        # tier is usable is model-specific and decided by the chat template,
+        # which rejects the ones it does not implement (a 400 naming the ones
+        # it does). Rewriting a tier here would silently substitute a level
+        # the caller did not ask for, or, for a template without ``max``,
+        # fail a request the model could serve.
         # ``task_budget`` is a soft hint forwarded as a custom param so the
         # model can see it without it becoming a hard cap (``max_tokens``
         # is still the hard cap).
@@ -901,9 +907,7 @@ class AnthropicServing:
                     },
                 )
             if oc.effort is not None:
-                chat_request.reasoning_effort = (
-                    "max" if oc.effort == "xhigh" else oc.effort
-                )
+                chat_request.reasoning_effort = oc.effort
             if oc.task_budget is not None:
                 # Custom params are silently ignored by backends that
                 # don't recognise them; logging it makes the propagation
